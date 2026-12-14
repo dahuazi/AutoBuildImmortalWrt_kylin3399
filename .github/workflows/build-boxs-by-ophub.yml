@@ -28,7 +28,7 @@ on:
           - 6.6.y
           - 6.12.y
       openwrt_board:
-        description: "选择型号"
+        description: "选择型号 (rk3568-bendian-one 请选择 bdkj-bd-one)"
         required: false
         default: "a311d-oes"
         type: choice
@@ -75,6 +75,7 @@ on:
           - orangepi-5b
           - alark35-3500
           - anas3035
+          - bdkj-bd-one
           - beikeyun
           - chainedbox
           - crrc
@@ -319,6 +320,10 @@ jobs:
         id: rename
         run: |
           MODEL=${{ inputs.openwrt_board }}
+          # ophub 机型库中的 bdkj-bd-one 即 rk3568-bendian-one，输出统一命名
+          if [ "$MODEL" = "bdkj-bd-one" ]; then
+            MODEL="rk3568-bendian-one"
+          fi
           LUCI_VERSION="${{ github.event.inputs.luci_version }}"
 
           for FILE in ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz; do
