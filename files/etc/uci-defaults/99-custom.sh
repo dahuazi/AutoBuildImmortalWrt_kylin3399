@@ -58,6 +58,12 @@ case "$board_name" in
         count=5
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
         ;;
+    "dg,nas-lite")
+        # DG-NAS-LITE (RK3568): 单网口 eth0 (RTL8211F)，无交换机；count=1 走 DHCP 模式
+        wan_ifname="eth0"
+        lan_ifnames=""
+        echo "Using $board_name mapping: single NIC $wan_ifname" >>"$LOGFILE"
+        ;;
     *)
         # 默认第一个接口为WAN，其余为LAN
         wan_ifname=$(echo "$ifnames" | awk '{print $1}')

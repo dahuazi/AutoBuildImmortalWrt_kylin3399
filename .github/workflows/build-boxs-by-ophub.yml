@@ -28,7 +28,7 @@ on:
           - 6.6.y
           - 6.12.y
       openwrt_board:
-        description: "选择型号 (rk3568-bendian-one 请选择 bdkj-bd-one)"
+        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite)"
         required: false
         default: "bdkj-bd-one"
         type: choice
@@ -36,6 +36,7 @@ on:
           - a311d
           - jp-tvbox
           - bdkj-bd-one
+          - dg-nas-lite
           - dc-a588
           - dg-tn3568
           - king3399
@@ -174,10 +175,11 @@ jobs:
         id: rename
         run: |
           MODEL=${{ inputs.openwrt_board }}
-          # ophub 机型库中的 bdkj-bd-one 即 rk3568-bendian-one，输出统一命名
-          if [ "$MODEL" = "bdkj-bd-one" ]; then
-            MODEL="rk3568-bendian-one"
-          fi
+          # ophub 机型库中的缩写板名映射为完整输出名
+          case "$MODEL" in
+            bdkj-bd-one) MODEL="rk3568-bendian-one" ;;
+            dg-nas-lite) MODEL="rk3568-dg-nas-lite" ;;
+          esac
           LUCI_VERSION="${{ github.event.inputs.luci_version }}"
 
           for FILE in ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz; do
