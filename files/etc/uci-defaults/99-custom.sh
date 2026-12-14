@@ -50,6 +50,14 @@ case "$board_name" in
         lan_ifnames="eth0"
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
         ;;
+    "bendian,bd-one")
+        # BenDian One (RK3568): eth0 为 RTL8211F 独立网口(WAN)，lan1-lan4 为 RTL8367S DSA 交换机网口(LAN)
+        # DSA 用户端口没有 /sys/class/net/*/device，不能被上面的 eth* 枚举统计到，这里直接指定
+        wan_ifname="eth0"
+        lan_ifnames="lan1 lan2 lan3 lan4"
+        count=5
+        echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
+        ;;
     *)
         # 默认第一个接口为WAN，其余为LAN
         wan_ifname=$(echo "$ifnames" | awk '{print $1}')
@@ -78,6 +86,19 @@ elif [ "$count" -gt 1 ]; then
     uci set network.wan6=interface
     uci set network.wan6.device="$wan_ifname"
     uci set network.wan6.proto='dhcpv6'
+
+    # BenDian One 的板名不在 OpenWrt 默认板型表里，首次生成的 lan 直接绑在 eth0 上，
+    # 这里补建 br-lan 桥接设备并让 lan 接口改用它
+    if [ "$board_name" = "bendian,bd-one" ]; then
+        uci set network.lan.device='br-lan'
+        dev_section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')
+        if [ -z "$dev_section" ]; then
+            new_dev=$(uci add network device)
+            uci set "network.${new_dev}.name=br-lan"
+            uci set "network.${new_dev}.type=bridge"
+            echo "Created br-lan bridge device section: $new_dev" >>$LOGFILE
+        fi
+    fi
 
     # 查找 br-lan 设备 section
     section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')

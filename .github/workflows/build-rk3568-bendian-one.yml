@@ -1,0 +1,226 @@
+name: Build rk3568-bendian-one (BenDian One)
+
+on:
+  workflow_dispatch:
+    inputs:
+      luci_version:
+        description: "选择 ImmortalWrt 版本 (25.12.x 为 apk, 24.10.x 为 opkg)"
+        required: true
+        default: "25.12.1"
+        type: choice
+        options:
+          - 25.12.2
+          - 25.12.1
+          - 25.12.0
+          - 24.10.6
+          - 24.10.5
+          - 24.10.4
+      base_profile:
+        description: "底包使用的 RK3568 ImageBuilder 机型 (DTB 与引导会被替换为 BenDian One 原机文件)"
+        required: true
+        default: "friendlyarm_nanopi-r5s"
+        type: string
+      custom_router_ip:
+        description: "请设置软路由的管理地址 格式:192.168.x.1 或 10.x.x.1"
+        required: true
+        default: "192.168.100.1"
+      rootfs_partsize:
+        description: "选择软件包空间大小"
+        required: true
+        type: choice
+        default: "1G"
+        options:
+          - "1G"
+          - "2G"
+          - "3G"
+          - "4G"
+      enable_store:
+        description: "集成 store 商店"
+        required: false
+        type: boolean
+        default: false
+      include_docker:
+        description: "是否编译 Docker 插件"
+        required: true
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
+      enable_pppoe:
+        description: "是否配置PPPoE拨号信息?"
+        required: true
+        default: "no"
+        type: choice
+        options:
+          - "yes"
+          - "no"
+      pppoe_account:
+        description: "宽带账号 (若启用PPPoE)"
+        required: false
+      pppoe_password:
+        description: "宽带密码 (若启用PPPoE)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set executable permissions
+        run: |
+          chmod +x rockchip/build24.sh rockchip/build25.sh
+          chmod +x rk3568-bendian-one/patch-image.sh rk3568-bendian-one/fit_repack.py
+
+      - name: Save Custom Router IP into OpenWrt files
+        run: |
+          mkdir -p "${{ github.workspace }}/custom"
+          echo "${{ inputs.custom_router_ip }}" > "${{ github.workspace }}/custom/custom_router_ip.txt"
+          echo "您设置的 Rockchip 软路由管理地址是:${{ inputs.custom_router_ip }}"
+
+      - name: Validate PPPoE Inputs
+        run: |
+          if [[ "${{ inputs.enable_pppoe }}" == "yes" ]]; then
+            if [[ -z "${{ inputs.pppoe_account }}" || -z "${{ inputs.pppoe_password }}" ]]; then
+              echo "Error: PPPoE account and password must be provided when PPPoE is enabled!"
+              exit 1
+            fi
+          fi
+
+      - name: Prepare build options
+        run: |
+          version="${{ inputs.luci_version }}"
+          case "$version" in
+            24.10.*)
+              echo "SERIES=24.10" >> "$GITHUB_ENV"
+              echo "BUILD_SCRIPT=rockchip/build24.sh" >> "$GITHUB_ENV"
+              echo "CONFIG_FILE=rockchip/imm.config" >> "$GITHUB_ENV"
+              custom_file="shell/custom-packages.sh"
+              ;;
+            *)
+              echo "SERIES=25.12" >> "$GITHUB_ENV"
+              echo "BUILD_SCRIPT=rockchip/build25.sh" >> "$GITHUB_ENV"
+              echo "CONFIG_FILE=rockchip/imm25.config" >> "$GITHUB_ENV"
+              custom_file="shell/apk-custom-packages.sh"
+              ;;
+          esac
+          echo "CUSTOM_FILE=$custom_file" >> "$GITHUB_ENV"
+
+          if [ "${{ inputs.enable_store }}" = "true" ]; then
+            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-app-store"' >> "$custom_file"
+            echo "✅ 已追加 luci-app-store"
+          else
+            echo "❎ 未启用 luci-app-store"
+          fi
+
+          if [ "${{ inputs.include_docker }}" = "yes" ]; then
+            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES docker"' >> shell/custom-packages.sh
+            echo "✅ 已为 rk3568-bendian-one 补充 docker 组件"
+          fi
+
+      - name: Building ImmortalWrt for rk3568-bendian-one
+        run: |
+          profile="${{ inputs.base_profile }}"
+          include_docker="${{ inputs.include_docker }}"
+          rootfs_partsize="${{ inputs.rootfs_partsize }}"
+          case "$rootfs_partsize" in
+            1G) ROOTFS_SIZE=1024 ;;
+            2G) ROOTFS_SIZE=2048 ;;
+            3G) ROOTFS_SIZE=3072 ;;
+            4G) ROOTFS_SIZE=4096 ;;
+          esac
+          echo "ROOTFS_SIZE=$ROOTFS_SIZE" >> "$GITHUB_ENV"
+          echo "底包机型: $profile -> 目标设备: rk3568-bendian-one"
+          # BenDian One 硬件所需内核模块 (SATA/NVMe/风扇/ADC按键/文件系统)
+          device_packages="kmod-ata-ahci-dwc kmod-hwmon-gpiofan kmod-input-adc-keys kmod-nvme kmod-usb-storage kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3"
+          docker run --rm -i \
+              --user root \
+              -v "${{ github.workspace }}/bin:/home/build/immortalwrt/bin" \
+              -v "${{ github.workspace }}/files:/home/build/immortalwrt/files" \
+              -v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config" \
+              -v "${{ github.workspace }}/arch/arch.conf:/home/build/immortalwrt/files/etc/opkg/arch.conf" \
+              -v "${{ github.workspace }}/${{ env.CONFIG_FILE }}:/home/build/immortalwrt/.config" \
+              -v "${{ github.workspace }}/shell:/home/build/immortalwrt/shell" \
+              -v "${{ github.workspace }}/${{ env.BUILD_SCRIPT }}:/home/build/immortalwrt/build.sh" \
+              -e PROFILE=$profile \
+              -e INCLUDE_DOCKER=$include_docker \
+              -e ROOTFS_PARTSIZE=$ROOTFS_SIZE \
+              -e EXTRA_PACKAGES="$device_packages" \
+              -e ENABLE_PPPOE=${{ inputs.enable_pppoe }} \
+              -e PPPOE_ACCOUNT=${{ inputs.pppoe_account }} \
+              -e PPPOE_PASSWORD=${{ inputs.pppoe_password }} \
+          immortalwrt/imagebuilder:rockchip-armv8-openwrt-${{ inputs.luci_version }} /bin/bash /home/build/immortalwrt/build.sh
+
+      - name: Download BenDian One DTB and bootloader
+        run: |
+          assets="$RUNNER_TEMP/bendian-one-assets"
+          mkdir -p "$assets"
+          base_url="https://raw.githubusercontent.com/a1303045940/fnnas/main"
+          curl -fL --retry 3 --retry-delay 3 "$base_url/dtb/rk3568-bd-one.dtb" -o "$assets/rk3568-bd-one.dtb"
+          curl -fL --retry 3 --retry-delay 3 "$base_url/my-boot/u-boot-rk3568-bd-one.itb" -o "$assets/u-boot-rk3568-bd-one.itb"
+          curl -fL --retry 3 --retry-delay 3 "$base_url/my-boot/idbloader-rk3568-bd-one.img" -o "$assets/idbloader-rk3568-bd-one.img"
+          ls -lh "$assets"
+          echo "ASSETS_DIR=$assets" >> "$GITHUB_ENV"
+
+      - name: Install u-boot-tools (mkimage)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq u-boot-tools
+
+      - name: Patch image (replace DTB in FIT + inject original bootloader)
+        run: |
+          image="$(find bin/targets/rockchip/armv8 -maxdepth 1 -type f -name '*.img.gz' | head -n1)"
+          if [ -z "$image" ] || [ ! -f "$image" ]; then
+            echo "❌ 未找到 ImageBuilder 输出的 .img.gz"
+            ls -la bin/targets/rockchip/armv8 || true
+            exit 1
+          fi
+          echo "底包镜像: $image"
+          rk3568-bendian-one/patch-image.sh \
+            --image-gz "$image" \
+            --out-dir output \
+            --version "${{ inputs.luci_version }}" \
+            --dtb "$ASSETS_DIR/rk3568-bd-one.dtb" \
+            --uboot-itb "$ASSETS_DIR/u-boot-rk3568-bd-one.itb" \
+            --idbloader "$ASSETS_DIR/idbloader-rk3568-bd-one.img"
+          ls -lh output/
+
+      - name: Create info
+        run: |
+          cat > "${{ github.workspace }}/router-info.md" <<EOF
+          ## 📡 rk3568-bendian-one (BenDian One) 固件信息
+
+          - ✳️ **设备型号**: BenDian One (RK3568, compatible: \`bendian,bd-one\`)
+          - 🧩 **ImmortalWrt 版本**: ${{ inputs.luci_version }}
+          - 📦 **底包机型**: ${{ inputs.base_profile }}
+          - 🏠 **后台地址**: ${{ inputs.custom_router_ip }}
+          - 👤 **用户名**: root
+          - 🔑 **密码**: 无
+          - 🌐 **网口布局**: eth0 (RTL8211F 独立网口, WAN) + lan1-lan4 (RTL8367S DSA 交换机, LAN)
+          - 🥾 **引导文件**: 原机 idbloader + u-boot-rk3568-bd-one.itb (已适配 RES 键)
+          - 🌳 **设备树**: rk3568-bd-one.dtb (来自 a1303045940/fnnas)
+          EOF
+
+          if [ "${{ inputs.include_docker }}" == "yes" ]; then
+            echo -e "\n#### 默认带docker" >> "${{ github.workspace }}/router-info.md"
+          else
+            echo -e "\n#### 不带docker" >> "${{ github.workspace }}/router-info.md"
+          fi
+
+      - name: Upload firmware to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: rk3568-bendian-one
+          name: ImmortalWrt-Rockchip-rk3568-bendian-one
+          body_path: ${{ github.workspace }}/router-info.md
+          files: |
+            ${{ github.workspace }}/output/*.img.gz
+          token: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}

@@ -71,6 +71,11 @@ PACKAGES="$PACKAGES luci-i18n-filemanager-zh-cn"
 # ======== shell/custom-packages.sh =======
 # 合并imm仓库以外的第三方插件
 PACKAGES="$PACKAGES $CUSTOM_PACKAGES"
+# 设备专属补充包(例如 rk3568-bendian-one 的硬件驱动)
+if [ -n "${EXTRA_PACKAGES:-}" ]; then
+  echo "Adding EXTRA_PACKAGES: $EXTRA_PACKAGES"
+  PACKAGES="$PACKAGES $EXTRA_PACKAGES"
+fi
 
 # 构建镜像
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Building image with the following packages:"
