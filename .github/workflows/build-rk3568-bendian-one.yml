@@ -76,10 +76,7 @@ jobs:
       - name: Set executable permissions
         run: |
           chmod +x rockchip/build24.sh rockchip/build25.sh
-          chmod +x rk3568-bendian-one/patch-image.sh rk3568-bendian-one/fit_repack.py
-          chmod +x files/etc/init.d/ethrename
-          mkdir -p files/etc/rc.d
-          ln -sf ../init.d/ethrename files/etc/rc.d/S18ethrename
+          chmod +x rk3568-bendian-one/patch-image.sh rk3568-bendian-one/fit_repack.py rk3568-bendian-one/reorder_eth_dtb.py
 
       - name: Save Custom Router IP into OpenWrt files
         run: |
@@ -164,7 +161,9 @@ jobs:
         run: |
           assets="$RUNNER_TEMP/bendian-one-assets"
           mkdir -p "$assets"
-          # DTB 使用仓库内版本（含正确的 ethernet0/ethernet1 alias，需配合 ethrename 使用）
+          # DTB 使用仓库内版本：含正确 ethernet0/ethernet1 alias，且根节点顺序把
+          # fe2a0000（fixed-link CPU 口）排在 fe010000（RTL8211F WAN）之前，
+          # 内核按 DT 顺序探测，天然固定 eth0=CPU 口 / eth1=WAN，无需改名脚本
           cp rk3568-bendian-one/rk3568-bd-one.dtb "$assets/rk3568-bd-one.dtb"
           sha256sum "$assets/rk3568-bd-one.dtb"
           base_url="https://raw.githubusercontent.com/a1303045940/fnnas/main"
@@ -209,8 +208,8 @@ jobs:
           - 🔑 **密码**: 无
           - 🌐 **网口布局**: eth1 (fe010000, RTL8211F 独立千兆网口, WAN) + eth0 (fe2a0000, RTL8367S 交换机 CPU 口) 带出 lan1-lan4 (DSA 交换网口, LAN)
           - 🥾 **引导文件**: 原机 idbloader + u-boot-rk3568-bd-one.itb (已适配 RES 键)
-          - 🌳 **设备树**: rk3568-bd-one.dtb (仓库内置，含正确 ethernet0/ethernet1 alias)
-          - 🔁 **网口命名**: 内置 /etc/init.d/ethrename 开机自动固定 eth0=RTL8367S CPU 口、eth1=RTL8211F WAN
+          - 🌳 **设备树**: rk3568-bd-one.dtb (仓库内置，alias 与根节点顺序保证网口命名)
+          - 🔁 **网口命名**: DTB 层面固定 eth0=RTL8367S CPU 口、eth1=RTL8211F WAN（无需 ethrename 启动脚本）
           EOF
 
           if [ "${{ inputs.include_docker }}" == "yes" ]; then

@@ -3,9 +3,11 @@
 # Rockchip image (e.g. immortalwrt-24.10.6-rk3568-bendian-one-btrfs-*.img.gz).
 #
 # The ophub chain packs the kernel package's own dtb into bootfs; for
-# rk3568-bendian-one we must use the DTB that carries the correct ethernet
-# aliases (ethernet0 = fe2a0000 RTL8367S CPU port, ethernet1 = fe010000
-# RTL8211F WAN), together with /etc/init.d/ethrename on boot.
+# rk3568-bendian-one we use the repo DTB with the correct aliases
+# (ethernet0 = fe2a0000 RTL8367S CPU port, ethernet1 = fe010000
+# RTL8211F WAN) and root-node order (fe2a0000 before fe010000) so Linux
+# probes the fixed-link CPU port first and deterministically names
+# eth0 = fe2a0000, eth1 = fe010000 without any rename init script.
 set -euo pipefail
 
 IMAGE_GZ=""
@@ -28,13 +30,27 @@ for f in "$IMAGE_GZ" "$DTB"; do
     [ -n "$f" ] && [ -f "$f" ] || { echo "ERROR: required file missing: '$f'" >&2; exit 1; }
 done
 
-python3 - "$DTB" <<'PY'
-import struct, sys
-with open(sys.argv[1], 'rb') as f:
-    magic = struct.unpack('>I', f.read(4))[0]
-if magic != 0xD00DFEED:
-    sys.exit('ERROR: %s is not a valid DTB (FDT magic missing)' % sys.argv[1])
-print('DTB OK: %s sha256=%s' % (sys.argv[1], __import__('hashlib').sha256(open(sys.argv[1], 'rb').read()).hexdigest()))
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+python3 - "$DTB" "$SCRIPT_DIR" <<'PY'
+import hashlib, struct, sys
+dtb, script_dir = sys.argv[1:3]
+blob = open(dtb, 'rb').read()
+if struct.unpack('>I', blob[:4])[0] != 0xD00DFEED:
+    sys.exit('ERROR: %s is not a valid DTB (FDT magic missing)' % dtb)
+sys.path.insert(0, script_dir)
+from fit_repack import parse_fdt, prop_str
+nodes = parse_fdt(blob)
+order = [p for p in nodes if p.count('/') == 1]
+if '/ethernet@fe2a0000' not in order or '/ethernet@fe010000' not in order:
+    sys.exit('ERROR: DTB is missing ethernet@fe2a0000 / ethernet@fe010000')
+if order.index('/ethernet@fe2a0000') > order.index('/ethernet@fe010000'):
+    sys.exit('ERROR: DTB must list ethernet@fe2a0000 before ethernet@fe010000 (eth0/eth1 naming)')
+if prop_str(nodes['/aliases'], 'ethernet0') != '/ethernet@fe2a0000' or \
+   prop_str(nodes['/aliases'], 'ethernet1') != '/ethernet@fe010000':
+    sys.exit('ERROR: DTB ethernet aliases must be ethernet0=/ethernet@fe2a0000, ethernet1=/ethernet@fe010000')
+print('DTB OK: %s sha256=%s (eth0=fe2a0000, eth1=fe010000 by DT order)'
+      % (dtb, hashlib.sha256(blob).hexdigest()))
 PY
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bendian-ophub-dtb.XXXXXX")"

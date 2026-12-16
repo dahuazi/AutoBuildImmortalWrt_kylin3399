@@ -54,15 +54,11 @@ case "$board_name" in
         # BenDian One (RK3568): eth1 (fe010000, RTL8211F) 为独立千兆网口(WAN)；
         # eth0 (fe2a0000) 是 RTL8367S 交换机 CPU 口(DSA conduit)，由 DSA 带出 lan1-lan4 四个交换网口(LAN)
         # DSA 用户端口没有 /sys/class/net/*/device，不能被上面的 eth* 枚举统计到，这里直接指定
+        # 网口命名稳定性由 DTB 保证：DTB 中 ethernet@fe2a0000（fixed-link CPU 口）排在
+        # ethernet@fe010000（RTL8211F WAN）之前，内核按 DT 顺序探测，固定得到 eth0/eth1，无需启动脚本改名
         wan_ifname="eth1"
         lan_ifnames="lan1 lan2 lan3 lan4"
         count=5
-        # 确保 ethrename 开机自启：S18 早于 network 启动，固定 eth0/eth1 与 DTB alias 一致
-        if [ -f /etc/init.d/ethrename ]; then
-            chmod +x /etc/init.d/ethrename
-            /etc/init.d/ethrename enable >/dev/null 2>&1
-            echo "ethrename enabled for $board_name" >>"$LOGFILE"
-        fi
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
         ;;
     "dg,nas-lite")
