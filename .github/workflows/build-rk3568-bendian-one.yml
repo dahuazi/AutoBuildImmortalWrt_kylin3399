@@ -202,7 +202,7 @@ jobs:
           - 🏠 **后台地址**: ${{ inputs.custom_router_ip }}
           - 👤 **用户名**: root
           - 🔑 **密码**: 无
-          - 🌐 **网口布局**: eth0 (RTL8211F 独立网口, WAN) + lan1-lan4 (RTL8367S DSA 交换机, LAN)
+          - 🌐 **网口布局**: eth1 (fe010000, RTL8211F 独立千兆网口, WAN) + eth0 (fe2a0000, RTL8367S 交换机 CPU 口) 带出 lan1-lan4 (DSA 交换网口, LAN)
           - 🥾 **引导文件**: 原机 idbloader + u-boot-rk3568-bd-one.itb (已适配 RES 键)
           - 🌳 **设备树**: rk3568-bd-one.dtb (来自 a1303045940/fnnas)
           EOF

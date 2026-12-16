@@ -51,9 +51,10 @@ case "$board_name" in
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
         ;;
     "bendian,bd-one")
-        # BenDian One (RK3568): eth0 为 RTL8211F 独立网口(WAN)，lan1-lan4 为 RTL8367S DSA 交换机网口(LAN)
+        # BenDian One (RK3568): eth1 (fe010000, RTL8211F) 为独立千兆网口(WAN)；
+        # eth0 (fe2a0000) 是 RTL8367S 交换机 CPU 口(DSA conduit)，由 DSA 带出 lan1-lan4 四个交换网口(LAN)
         # DSA 用户端口没有 /sys/class/net/*/device，不能被上面的 eth* 枚举统计到，这里直接指定
-        wan_ifname="eth0"
+        wan_ifname="eth1"
         lan_ifnames="lan1 lan2 lan3 lan4"
         count=5
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
@@ -93,8 +94,8 @@ elif [ "$count" -gt 1 ]; then
     uci set network.wan6.device="$wan_ifname"
     uci set network.wan6.proto='dhcpv6'
 
-    # BenDian One 的板名不在 OpenWrt 默认板型表里，首次生成的 lan 直接绑在 eth0 上，
-    # 这里补建 br-lan 桥接设备并让 lan 接口改用它
+    # BenDian One 的板名不在 OpenWrt 默认板型表里，首次生成的 lan 可能绑在错误的设备上，
+    # 这里补建 br-lan 桥接设备并让 lan 接口改用它（桥内只放 DSA 用户口 lan1-lan4）
     if [ "$board_name" = "bendian,bd-one" ]; then
         uci set network.lan.device='br-lan'
         dev_section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')
