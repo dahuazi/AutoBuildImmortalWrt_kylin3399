@@ -90,7 +90,12 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set executable permissions
-        run: chmod +x ${{ github.workspace }}/n1/build.sh
+        run: |
+          chmod +x ${{ github.workspace }}/n1/build.sh
+          chmod +x ${{ github.workspace }}/files/etc/init.d/ethrename
+          chmod +x ${{ github.workspace }}/rk3568-bendian-one/patch-ophub-dtb.sh
+          mkdir -p files/etc/rc.d
+          ln -sf ../init.d/ethrename files/etc/rc.d/S18ethrename
 
       - name: Debug workspace contents
         run: ls -R
@@ -128,6 +133,8 @@ jobs:
               --user root \
               -v "${{ github.workspace }}/bin:/home/build/immortalwrt/bin" \
               -v "${{ github.workspace }}/files/etc/uci-defaults:/home/build/immortalwrt/files/etc/uci-defaults" \
+              -v "${{ github.workspace }}/files/etc/init.d:/home/build/immortalwrt/files/etc/init.d" \
+              -v "${{ github.workspace }}/files/etc/rc.d:/home/build/immortalwrt/files/etc/rc.d" \
               -v "${{ github.workspace }}/arch/arch.conf:/home/build/immortalwrt/files/etc/opkg/arch.conf" \
               -v "${{ github.workspace }}/shell:/home/build/immortalwrt/shell" \
               -v "${{ github.workspace }}/n1/banner:/home/build/immortalwrt/files/mnt/banner" \
@@ -159,6 +166,14 @@ jobs:
           fi
           echo "file=$ROOTFS_FILE" >> $GITHUB_OUTPUT
 
+      - name: Verify ethrename in rootfs
+        run: |
+          ROOTFS="${{ steps.find_rootfs.outputs.file }}"
+          tar tzvf "$ROOTFS" | grep -E 'etc/init\.d/ethrename|etc/rc\.d/S18ethrename' || {
+            echo "ERROR: ethrename or its rc.d symlink is missing from rootfs"
+            exit 1
+          }
+
       - name: Package armsr-armv8 as ImmortalWrt by ophub
         uses: ophub/amlogic-s9xxx-openwrt@main
         with:
@@ -170,6 +185,17 @@ jobs:
           kernel_usage: flippy
           builder_name: ${{ inputs.builder_name }}
           openwrt_files: "openwrt-armvirt-64-default-rootfs.tar.gz"
+
+      - name: Patch DTB for bdkj-bd-one
+        if: ${{ inputs.openwrt_board == 'bdkj-bd-one' }}
+        run: |
+          for FILE in ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz; do
+            [ -f "$FILE" ] || continue
+            echo "Patching DTB in: $FILE"
+            bash rk3568-bendian-one/patch-ophub-dtb.sh \
+              --image-gz "$FILE" \
+              --dtb rk3568-bendian-one/rk3568-bd-one.dtb
+          done
 
       - name: Rename .img.gz files
         id: rename

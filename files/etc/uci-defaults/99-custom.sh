@@ -57,6 +57,12 @@ case "$board_name" in
         wan_ifname="eth1"
         lan_ifnames="lan1 lan2 lan3 lan4"
         count=5
+        # 确保 ethrename 开机自启：S18 早于 network 启动，固定 eth0/eth1 与 DTB alias 一致
+        if [ -f /etc/init.d/ethrename ]; then
+            chmod +x /etc/init.d/ethrename
+            /etc/init.d/ethrename enable >/dev/null 2>&1
+            echo "ethrename enabled for $board_name" >>"$LOGFILE"
+        fi
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
         ;;
     "dg,nas-lite")
