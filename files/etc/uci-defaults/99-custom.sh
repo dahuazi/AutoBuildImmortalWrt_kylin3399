@@ -67,6 +67,13 @@ case "$board_name" in
         lan_ifnames=""
         echo "Using $board_name mapping: single NIC $wan_ifname" >>"$LOGFILE"
         ;;
+    "rockchip,rk3588-evb1-lp4-v10")
+        # RK3588 MINI PC V11: eth0 为板载 GMAC (fe1b0000, RTL8211F) 作 LAN；
+        # eth1 为 PCIe RTL8111 网卡 (r8169) 作 WAN。仅 eth0 存在时 count=1 走 DHCP 模式
+        wan_ifname="eth1"
+        lan_ifnames="eth0"
+        echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
+        ;;
     *)
         # 默认第一个接口为WAN，其余为LAN
         wan_ifname=$(echo "$ifnames" | awk '{print $1}')
@@ -96,31 +103,37 @@ elif [ "$count" -gt 1 ]; then
     uci set network.wan6.device="$wan_ifname"
     uci set network.wan6.proto='dhcpv6'
 
-    # BenDian One 的板名不在 OpenWrt 默认板型表里，首次生成的 lan 可能绑在错误的设备上，
-    # 这里补建 br-lan 桥接设备并让 lan 接口改用它（桥内只放 DSA 用户口 lan1-lan4）
-    if [ "$board_name" = "bendian,bd-one" ]; then
-        uci set network.lan.device='br-lan'
-        dev_section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')
-        if [ -z "$dev_section" ]; then
-            new_dev=$(uci add network device)
-            uci set "network.${new_dev}.name=br-lan"
-            uci set "network.${new_dev}.type=bridge"
-            echo "Created br-lan bridge device section: $new_dev" >>$LOGFILE
-        fi
-    fi
-
-    # 查找 br-lan 设备 section
-    section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')
-    if [ -z "$section" ]; then
-        echo "error：cannot find device 'br-lan'." >>$LOGFILE
+    if [ "$board_name" = "rockchip,rk3588-evb1-lp4-v10" ]; then
+        # RK3588 MINI PC V11 只有单个 LAN 口 eth0，直接绑定到 lan 接口，无需网桥
+        uci set network.lan.device="$lan_ifnames"
+        echo "Set LAN device directly: $lan_ifnames" >>$LOGFILE
     else
-        # 删除原有ports
-        uci -q delete "network.$section.ports"
-        # 添加LAN接口端口
-        for port in $lan_ifnames; do
-            uci add_list "network.$section.ports"="$port"
-        done
-        echo "Updated br-lan ports: $lan_ifnames" >>$LOGFILE
+        # BenDian One 的板名不在 OpenWrt 默认板型表里，首次生成的 lan 可能绑在错误的设备上，
+        # 这里补建 br-lan 桥接设备并让 lan 接口改用它（桥内只放 DSA 用户口 lan1-lan4）
+        if [ "$board_name" = "bendian,bd-one" ]; then
+            uci set network.lan.device='br-lan'
+            dev_section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')
+            if [ -z "$dev_section" ]; then
+                new_dev=$(uci add network device)
+                uci set "network.${new_dev}.name=br-lan"
+                uci set "network.${new_dev}.type=bridge"
+                echo "Created br-lan bridge device section: $new_dev" >>$LOGFILE
+            fi
+        fi
+
+        # 查找 br-lan 设备 section
+        section=$(uci show network | awk -F '[.=]' '/\.@?device\[\d+\]\.name=.br-lan.$/ {print $2; exit}')
+        if [ -z "$section" ]; then
+            echo "error：cannot find device 'br-lan'." >>$LOGFILE
+        else
+            # 删除原有ports
+            uci -q delete "network.$section.ports"
+            # 添加LAN接口端口
+            for port in $lan_ifnames; do
+                uci add_list "network.$section.ports"="$port"
+            done
+            echo "Updated br-lan ports: $lan_ifnames" >>$LOGFILE
+        fi
     fi
 
     # LAN口设置静态IP
