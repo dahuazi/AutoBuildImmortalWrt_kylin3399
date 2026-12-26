@@ -28,7 +28,7 @@ on:
           - 6.6.y
           - 6.12.y
       openwrt_board:
-        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite)"
+        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / rk3588-minipc-v11=RK3588 MINI PC V11 独立构建)"
         required: false
         default: "bdkj-bd-one"
         type: choice
@@ -41,8 +41,14 @@ on:
           - dg-tn3568
           - king3399
           - kylin3399
+          - rk3588-minipc-v11
           - s912
           - vplus
+      custom_router_ip:
+        description: "rk3588-minipc-v11 软路由管理地址 (格式 192.168.x.1 或 10.x.x.1)"
+        required: false
+        default: "192.168.100.1"
+        type: string
       include_docker:
         description: |
           是否编译 Docker 插件
@@ -84,6 +90,8 @@ permissions:
 
 jobs:
   build:
+    # rk3588-minipc-v11 走独立的 ImageBuilder 构建任务 (ophub 机型库无此板型)
+    if: ${{ inputs.openwrt_board != 'rk3588-minipc-v11' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
@@ -225,3 +233,157 @@ jobs:
             ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------------------
+  # RK3588 MINI PC V11 (厂商 DTS: rockchip,rk3588-evb1-lp4-v10)
+  # ophub 机型库/内核库没有该板型，因此单独走 RK3588 ImageBuilder (radxa_rock-5b-plus
+  # 底包) + DTB 转换 + FIT kernel.img 重打包 的构建流程，与 build-rk3588-minipc-v11.yml 一致。
+  # ---------------------------------------------------------------------------
+  build-rk3588-minipc-v11:
+    if: ${{ inputs.openwrt_board == 'rk3588-minipc-v11' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set executable permissions
+        run: |
+          chmod +x rockchip/build24.sh rockchip/build25.sh
+          chmod +x rk3588-minipc-v11/patch-image.sh rk3588-minipc-v11/fit_repack.py rk3588-minipc-v11/fix_dtb.py
+
+      - name: Save Custom Router IP into OpenWrt files
+        run: |
+          mkdir -p "${{ github.workspace }}/custom"
+          echo "${{ inputs.custom_router_ip }}" > "${{ github.workspace }}/custom/custom_router_ip.txt"
+          echo "您设置的 Rockchip 软路由管理地址是:${{ inputs.custom_router_ip }}"
+
+      - name: Prepare build options
+        run: |
+          version="${{ inputs.luci_version }}"
+          case "$version" in
+            24.10.*)
+              echo "SERIES=24.10" >> "$GITHUB_ENV"
+              echo "BUILD_SCRIPT=rockchip/build24.sh" >> "$GITHUB_ENV"
+              echo "CONFIG_FILE=rockchip/imm.config" >> "$GITHUB_ENV"
+              custom_file="shell/custom-packages.sh"
+              ;;
+            *)
+              echo "SERIES=25.12" >> "$GITHUB_ENV"
+              echo "BUILD_SCRIPT=rockchip/build25.sh" >> "$GITHUB_ENV"
+              echo "CONFIG_FILE=rockchip/imm25.config" >> "$GITHUB_ENV"
+              custom_file="shell/apk-custom-packages.sh"
+              ;;
+          esac
+          echo "CUSTOM_FILE=$custom_file" >> "$GITHUB_ENV"
+
+          if [ "${{ inputs.enable_store }}" = "true" ]; then
+            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-app-store"' >> "$custom_file"
+            echo "✅ 已追加 luci-app-store"
+          else
+            echo "❎ 未启用 luci-app-store"
+          fi
+
+          if [ "${{ inputs.include_docker }}" = "yes" ]; then
+            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES docker"' >> "$custom_file"
+            echo "✅ 已为 rk3588-minipc-v11 补充 docker 组件 ($custom_file)"
+          fi
+
+      - name: Building ImmortalWrt for rk3588-minipc-v11
+        run: |
+          profile="radxa_rock-5b-plus"
+          include_docker="${{ inputs.include_docker }}"
+          rootfs_partsize="${{ inputs.rootfs_partsize }}"
+          echo "底包机型: $profile -> 目标设备: rk3588-minipc-v11"
+          # RK3588 MINI PC V11 硬件所需内核模块/固件:
+          #   RTL8111 (PCIe, r8169) / AP6275P (PCIe, BCM43752 brcmfmac) /
+          #   SATA (dwc-ahci) / NVMe / USB 存储 / 常用文件系统
+          device_packages="kmod-ata-ahci-dwc kmod-usb-storage kmod-r8169 kmod-brcmfmac brcmfmac-firmware-43752-pcie brcmfmac-nvram-43752-pcie kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3"
+          docker run --rm -i \
+              --user root \
+              -v "${{ github.workspace }}/bin:/home/build/immortalwrt/bin" \
+              -v "${{ github.workspace }}/files:/home/build/immortalwrt/files" \
+              -v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config" \
+              -v "${{ github.workspace }}/arch/arch.conf:/home/build/immortalwrt/files/etc/opkg/arch.conf" \
+              -v "${{ github.workspace }}/${{ env.CONFIG_FILE }}:/home/build/immortalwrt/.config" \
+              -v "${{ github.workspace }}/shell:/home/build/immortalwrt/shell" \
+              -v "${{ github.workspace }}/${{ env.BUILD_SCRIPT }}:/home/build/immortalwrt/build.sh" \
+              -e PROFILE=$profile \
+              -e INCLUDE_DOCKER=$include_docker \
+              -e ROOTFS_PARTSIZE=$rootfs_partsize \
+              -e EXTRA_PACKAGES="$device_packages" \
+              -e ENABLE_PPPOE=no \
+              -e PPPOE_ACCOUNT="" \
+              -e PPPOE_PASSWORD="" \
+          immortalwrt/imagebuilder:rockchip-armv8-openwrt-${{ inputs.luci_version }} /bin/bash /home/build/immortalwrt/build.sh
+
+      - name: Prepare rk3588-minipc-v11 DTB
+        run: |
+          assets="$RUNNER_TEMP/minipc-v11-assets"
+          mkdir -p "$assets"
+          # 将厂商 BSP DTB 转换为主线内核可用的 DTB:
+          #   CRU 时钟/复位编号映射、rk806 稳压器节点改名、PCIe 资源修正、
+          #   WiFi 上电 GPIO hog、调试串口启用等
+          python3 rk3588-minipc-v11/fix_dtb.py \
+            rk3588-minipc-v11/rk3588-minipc-v11.dtb \
+            "$assets/rk3588-minipc-v11.dtb"
+          sha256sum rk3588-minipc-v11/rk3588-minipc-v11.dtb "$assets/rk3588-minipc-v11.dtb"
+          echo "ASSETS_DIR=$assets" >> "$GITHUB_ENV"
+
+      - name: Install u-boot-tools (mkimage)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq u-boot-tools
+
+      - name: Patch image (replace DTB in FIT kernel.img)
+        run: |
+          image="$(find bin/targets/rockchip/armv8 -maxdepth 1 -type f -name '*.img.gz' | head -n1)"
+          if [ -z "$image" ] || [ ! -f "$image" ]; then
+            echo "❌ 未找到 ImageBuilder 输出的 .img.gz"
+            ls -la bin/targets/rockchip/armv8 || true
+            exit 1
+          fi
+          echo "底包镜像: $image"
+          rk3588-minipc-v11/patch-image.sh \
+            --image-gz "$image" \
+            --out-dir output \
+            --version "${{ inputs.luci_version }}" \
+            --dtb "$ASSETS_DIR/rk3588-minipc-v11.dtb"
+          ls -lh output/
+
+      - name: Create info
+        run: |
+          cat > "${{ github.workspace }}/router-info.md" <<EOF
+          ## 📡 rk3588-minipc-v11 (RK3588 MINI PC V11) 固件信息
+
+          - ✳️ **设备型号**: RK3588 MINI PC V11 (RK3588, 厂商 DTS: rockchip,rk3588-evb1-lp4-v10)
+          - 🧩 **ImmortalWrt 版本**: ${{ inputs.luci_version }}
+          - 📦 **底包机型**: radxa_rock-5b-plus (RK3588 ImageBuilder, 保留其 generic-rk3588 U-Boot)
+          - 🏠 **后台地址**: ${{ inputs.custom_router_ip }}
+          - 👤 **用户名**: root
+          - 🔑 **密码**: 无
+          - 🌐 **网口布局**: eth0 = 板载 GMAC (fe1b0000, RTL8211F, LAN)；eth1 = PCIe RTL8111 (fe190000, r8169, WAN，检测到时启用)
+          - 📶 **无线**: AP6275P (PCIe BCM43752, brcmfmac + 43752 固件/nvram)，已通过 GPIO3_B1 hog 上电
+          - 💾 **存储**: eMMC (fe2e0000) 启动；SATA (fe230000) / NVMe / USB 存储均已内建模块支持
+          - 🥾 **引导文件**: 底包自带 generic-rk3588 U-Boot (idbloader @0x8000 + u-boot.itb @0x800000)
+          - 🌳 **设备树**: 由 rk3588-minipc-v11/rk3588-minipc-v11.dtb 经 fix_dtb.py 转换
+            (CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、WiFi 上电 hog、ttyS2 调试串口启用)
+          - 🛠️ **触发入口**: build-boxs-by-ophub.yml (openwrt_board=rk3588-minipc-v11)
+          EOF
+
+          if [ "${{ inputs.include_docker }}" == "yes" ]; then
+            echo -e "\n#### 默认带docker" >> "${{ github.workspace }}/router-info.md"
+          else
+            echo -e "\n#### 不带docker" >> "${{ github.workspace }}/router-info.md"
+          fi
+
+      - name: Upload firmware to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: rk3588-minipc-v11
+          name: ImmortalWrt-Rockchip-rk3588-minipc-v11
+          body_path: ${{ github.workspace }}/router-info.md
+          files: |
+            ${{ github.workspace }}/output/*.img.gz
+          token: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
