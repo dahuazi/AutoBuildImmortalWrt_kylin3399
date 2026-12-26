@@ -23,6 +23,24 @@ actually requires:
   6. the debug UART (serial@feb50000, ttyS2) is enabled and given the
      reg-io-width/reg-shift properties required by 8250_dw; the vendor DTB
      keeps it disabled and uses the non-mainline fiq-debugger console.
+  7. USB2 host controllers (EHCI/OHCI) get the mainline-only ACLK_USB gate
+     (CLKGATE_CON(42).2, no vendor counterpart) in their clock list and in
+     the USB power domain. Without it clk_disable_unused() gates the AXI
+     clock of the USB2 hosts and the EHCI/OHCI probes hang on register
+     access (boot freezes right after "assigned bus number").
+  8. USB3 DWC3 children get the controller clocks (and their mainline
+     names) moved down from the vendor wrapper node, which has no driver
+     in mainline and would otherwise leave those clocks unclaimed/gated.
+  9. rockchip-otp: clocks/resets renamed and reordered to the mainline
+     names ("otp", "apb_pclk", "phy", "arb") the driver requests.
+ 10. CPU nodes drop the vendor operating-points-v2 tables (which use
+     unsupported opp-supported-hw/pvtm data); like mainline RK3588 boards,
+     CPU DVFS is handled by the SCMI cpufreq driver.
+
+All string-valued properties written here keep their trailing NUL: the
+kernel's of_property_read_string_index() rejects a last string that is not
+NUL-terminated (-EILSEQ), which made e.g. reg-names "config" disappear and
+broke every PCIe controller probe ("Missing *config* reg space").
 
 The output is re-serialised with 64 KiB of FDT free space, so U-Boot can fix
 up /memory and /chosen (the vendor DTB has neither a /memory node nor a
@@ -56,6 +74,23 @@ PROP_RENAMES = {
 REGULATOR_NODE_RE = re.compile(r"^(DCDC|PLDO|NLDO)_REG(\d+)$")
 
 WIFI_POWER_GPIO = (3, 9)  # GPIO3_B1, WIFI,poweren_gpio in the vendor DTB
+
+# Mainline-only clock gate with no vendor equivalent (GATE_LINK at
+# RK3588_CLKGATE_CON(42) bit 2). Mainline lists it on the USB2 hosts and in
+# the USB power domain; it must be enabled there or clk_disable_unused()
+# shuts the USB2 AXI clock off.
+MAINLINE_ACLK_USB = 704
+
+VALID_CLK_IDS = frozenset(CLK_MAP.values()) | frozenset((MAINLINE_ACLK_USB,))
+VALID_RST_IDS = frozenset(RST_MAP.values())
+
+# String / string-list properties that must end with a NUL byte.
+STRING_PROPS = (
+    "compatible", "status", "reg-names", "reset-names", "clock-names",
+    "phy-names", "pinctrl-names", "line-name", "model", "clock-output-names",
+    "interrupt-names", "device_type", "nvmem-cell-names",
+    "power-domain-names",
+)
 
 
 class Node:
@@ -248,8 +283,50 @@ class Converter:
             "pcie_fixed": 0,
             "wifi_hog_added": 0,
             "uart_enabled": 0,
+            "usb_hosts_fixed": 0,
+            "usb3_fixed": 0,
+            "pd_clocks_added": 0,
+            "otp_fixed": 0,
+            "cpu_opp_removed": 0,
             "unmapped_skipped": 0,
         }
+
+    @staticmethod
+    def split_strings(raw):
+        return [s.decode("utf-8", "replace") for s in (raw or b"").split(b"\0") if s]
+
+    @staticmethod
+    def pack_strings(names):
+        # OF string lists must be NUL-terminated, including the last entry:
+        # of_property_read_string_index() returns -EILSEQ otherwise.
+        return b"".join(n.encode("utf-8") + b"\0" for n in names)
+
+    def parse_specifiers(self, raw, providers):
+        if raw is None or len(raw) % 4:
+            raise SystemExit("specifier property missing or bad length (%d)"
+                             % (len(raw) if raw is not None else -1))
+        arr = list(struct.unpack(">%dI" % (len(raw) // 4), raw))
+        out = []
+        i = 0
+        while i < len(arr):
+            ph = arr[i]
+            if ph not in providers:
+                raise SystemExit("unknown provider phandle 0x%x" % ph)
+            cells = providers[ph]
+            args = arr[i + 1:i + 1 + cells]
+            if len(args) != cells:
+                raise SystemExit("truncated specifier for provider 0x%x" % ph)
+            out.append((ph, args))
+            i += 1 + cells
+        return out
+
+    @staticmethod
+    def pack_specifiers(specs):
+        vals = []
+        for ph, args in specs:
+            vals.append(ph)
+            vals.extend(args)
+        return struct.pack(">%dI" % len(vals), *vals)
 
     def build_provider_maps(self):
         for n in self.nodes:
@@ -400,12 +477,12 @@ class Converter:
 
             new_reg = dbi + apb + cfg
             new_ranges = io_range + mem_range + (pref_range or [])
-            n.set("compatible", b"rockchip,rk3588-pcie\0rockchip,rk3568-pcie")
+            n.set("compatible", b"rockchip,rk3588-pcie\0rockchip,rk3568-pcie\0")
             n.set("reg", struct.pack(">%dI" % len(new_reg), *new_reg))
-            n.set("reg-names", b"dbi\0apb\0config")
+            n.set("reg-names", b"dbi\0apb\0config\0")
             n.set("ranges", struct.pack(">%dI" % len(new_ranges), *new_ranges))
             if n.get("reset-names") is not None:
-                n.set("reset-names", b"pwr\0pipe")
+                n.set("reset-names", b"pwr\0pipe\0")
             self.stats["pcie_fixed"] += 1
 
     def add_wifi_power_hog(self):
@@ -419,11 +496,19 @@ class Converter:
             raise SystemExit("GPIO3 bank node (gpio@fec40000) not found")
         if gpio_node.child("wifi-power-hog") is not None:
             return
+        gpio_ph_raw = gpio_node.get("phandle") or gpio_node.get("linux,phandle")
+        if gpio_ph_raw is None:
+            raise SystemExit("GPIO3 bank node has no phandle")
+        cells = gpio_node.get("#gpio-cells")
+        if cells is None or u32(cells) != 2:
+            raise SystemExit("GPIO3 bank node has unexpected #gpio-cells")
         hog = Node("wifi-power-hog", parent=gpio_node)
         hog.set("gpio-hog", b"")
-        hog.set("gpios", struct.pack(">II", pin, 0))  # active high
+        # gpios = <&gpio3 pin GPIO_ACTIVE_HIGH>: the controller phandle is
+        # mandatory, #gpio-cells is 2
+        hog.set("gpios", struct.pack(">III", u32(gpio_ph_raw), pin, 0))
         hog.set("output-high", b"")
-        hog.set("line-name", b"wifi-power")
+        hog.set("line-name", b"wifi-power\0")
         gpio_node.children.append(hog)
         self.stats["wifi_hog_added"] += 1
         print("WiFi power hog: gpio%d pin %d (GPIO3_B1) output-high" % (bank, pin))
@@ -432,7 +517,7 @@ class Converter:
         for n in self.nodes:
             if n.name != "serial@feb50000":
                 continue
-            n.set("status", b"okay")
+            n.set("status", b"okay\0")
             if n.get("reg-io-width") is None:
                 n.set("reg-io-width", struct.pack(">I", 4))
             if n.get("reg-shift") is None:
@@ -442,6 +527,154 @@ class Converter:
             return
         raise SystemExit("debug UART node serial@feb50000 not found")
 
+    USB2_HOST_NODES = ("usb@fc800000", "usb@fc840000",
+                       "usb@fc880000", "usb@fc8c0000")
+
+    def fix_usb_hosts(self):
+        """Add mainline ACLK_USB to the EHCI/OHCI clock lists.
+
+        Vendor nodes only carry HCLK_HOSTx, HCLK_HOST_ARBx and the u2phy
+        clock; mainline additionally enables ACLK_USB (a mainline-only gate).
+        Without it the host register block has no AXI clock and the probe
+        hangs during ehci_setup().
+        """
+        for n in self.nodes:
+            if n.name not in self.USB2_HOST_NODES:
+                continue
+            specs = self.parse_specifiers(n.get("clocks"), self.clock_providers)
+            cru = [s for s in specs if s[0] == self.cru_phandle]
+            other = [s for s in specs if s[0] != self.cru_phandle]
+            if len(other) != 1 or len(cru) not in (2, 3):
+                raise SystemExit("%s: unexpected USB2 host clocks layout" % n.path())
+            if any(s[1][0] == MAINLINE_ACLK_USB for s in cru):
+                continue
+            base = cru[:2]  # HCLK_HOSTx, HCLK_HOST_ARBx
+            new_specs = base + [(self.cru_phandle, [MAINLINE_ACLK_USB])] + other
+            n.set("clocks", self.pack_specifiers(new_specs))
+            n.set("clock-names",
+                  self.pack_strings(["usbhost", "arbiter", "aclk_usb", "utmi"]))
+            n.set("phy-names", self.pack_strings(["usb"]))
+            compat = self.split_strings(n.get("compatible"))
+            if "generic-ohci" in compat and "rockchip,rk3588-ohci" not in compat:
+                n.set("compatible",
+                      self.pack_strings(["rockchip,rk3588-ohci"] + compat))
+            self.stats["usb_hosts_fixed"] += 1
+            print("USB2 host clocks fixed (+ACLK_USB): %s" % n.path())
+
+    DWC3_CLOCK_ORDER = (
+        ("ref", "ref_clk"),
+        ("suspend", "suspend_clk"),
+        ("bus", "bus_clk"),
+        ("utmi", "utmi"),
+        ("pipe", "pipe"),
+    )
+
+    def fix_usb3_children(self):
+        """Move the DWC3 controller clocks from the vendor wrapper to the
+        controller node and give them the mainline clock-names.
+
+        The vendor puts clocks on /usbdrd3_x & /usbhost3_x wrappers that no
+        mainline driver binds; the snps,dwc3 child has none, so its clocks
+        are never claimed and get gated by clk_disable_unused().
+        """
+        for n in self.nodes:
+            if "snps,dwc3" not in self.split_strings(n.get("compatible")):
+                continue
+            if n.get("clocks") is not None:
+                continue
+            if n.parent is None or n.parent.get("clocks") is None:
+                raise SystemExit("%s: DWC3 node and parent both lack clocks" % n.path())
+            p = n.parent
+            pclks = self.parse_specifiers(p.get("clocks"), self.clock_providers)
+            pnames = self.split_strings(p.get("clock-names"))
+            if len(pclks) != len(pnames):
+                raise SystemExit("%s: parent clocks/clock-names mismatch" % n.path())
+            by_name = dict(zip(pnames, pclks))
+            picked = [(new, by_name[old])
+                      for old, new in self.DWC3_CLOCK_ORDER if old in by_name]
+            if not all(old in by_name for old, _ in self.DWC3_CLOCK_ORDER[:3]):
+                raise SystemExit("%s: parent lacks ref/suspend/bus clocks" % n.path())
+            n.set("clocks", self.pack_specifiers([s for _, s in picked]))
+            n.set("clock-names", self.pack_strings([new for new, _ in picked]))
+            # dwc3 uses devm_reset_control_array_get_optional_shared(): it
+            # takes every entry of "resets" by index, mainline has no names.
+            n.delete("reset-names")
+            n.delete("extcon")
+            self.stats["usb3_fixed"] += 1
+            print("USB3 clocks moved %s -> %s" % (p.path(), n.path()))
+
+    def fix_power_domains(self):
+        """Add ACLK_USB to the USB power domain's clock list (mainline order)."""
+        target = None
+        for n in self.nodes:
+            if n.name == "power-domain@31":
+                target = n
+                break
+        if target is None:
+            raise SystemExit("power-domain@31 (RK3588_PD_USB) not found")
+        specs = self.parse_specifiers(target.get("clocks"), self.clock_providers)
+        ids = [args[0] for ph, args in specs if ph == self.cru_phandle]
+        if MAINLINE_ACLK_USB in ids:
+            return
+        if 396 not in ids:  # ACLK_USB_ROOT; mainline inserts ACLK_USB after it
+            raise SystemExit("%s: ACLK_USB_ROOT missing from PD clocks" % target.path())
+        idx = next(i for i, (ph, args) in enumerate(specs)
+                   if ph == self.cru_phandle and args[0] == 396)
+        specs.insert(idx + 1, (self.cru_phandle, [MAINLINE_ACLK_USB]))
+        target.set("clocks", self.pack_specifiers(specs))
+        self.stats["pd_clocks_added"] += 1
+        print("PD_USB clocks: added ACLK_USB -> %s (%s)"
+              % (target.path(), ids))
+
+    def fix_otp(self):
+        """Rename/reorder OTP clocks and resets to mainline names."""
+        for n in self.nodes:
+            if "rockchip,rk3588-otp" not in self.split_strings(n.get("compatible")):
+                continue
+            specs = self.parse_specifiers(n.get("clocks"), self.clock_providers)
+            names = self.split_strings(n.get("clock-names"))
+            if len(specs) != 4 or len(names) != 4:
+                raise SystemExit("%s: unexpected OTP clocks layout" % n.path())
+            by_name = dict(zip(names, specs))
+            clk_order = (("otp", "otpc"), ("apb_pclk", "apb"),
+                         ("phy", "phy"), ("arb", "arb"))
+            clks = []
+            for new, old in clk_order:
+                if old not in by_name:
+                    raise SystemExit("%s: missing OTP clock '%s'" % (n.path(), old))
+                clks.append(by_name[old])
+            n.set("clocks", self.pack_specifiers(clks))
+            n.set("clock-names", self.pack_strings([new for new, _ in clk_order]))
+
+            rspecs = self.parse_specifiers(n.get("resets"), self.reset_providers)
+            rnames = self.split_strings(n.get("reset-names"))
+            if len(rspecs) != len(rnames):
+                raise SystemExit("%s: OTP resets/reset-names mismatch" % n.path())
+            rby = dict(zip(rnames, rspecs))
+            rst_order = (("otp", "otpc"), ("apb", "apb"), ("arb", "arb"))
+            rsts = []
+            for new, old in rst_order:
+                if old not in rby:
+                    raise SystemExit("%s: missing OTP reset '%s'" % (n.path(), old))
+                rsts.append(rby[old])
+            n.set("resets", self.pack_specifiers(rsts))
+            n.set("reset-names", self.pack_strings([new for new, _ in rst_order]))
+            self.stats["otp_fixed"] += 1
+            print("OTP clocks/resets normalised: %s" % n.path())
+
+    def fix_cpu_opp(self):
+        """Drop vendor CPU OPP tables (opp-supported-hw / PVTM based) so the
+        mainline SCMI cpufreq path drives the CPUs, as on mainline boards."""
+        for n in self.nodes:
+            if n.parent is None or n.parent.name != "cpus":
+                continue
+            if not n.name.startswith("cpu@"):
+                continue
+            if n.get("operating-points-v2") is not None:
+                n.delete("operating-points-v2")
+                self.stats["cpu_opp_removed"] += 1
+                print("CPU OPP table detached (SCMI cpufreq): %s" % n.path())
+
     def run(self):
         self.build_provider_maps()
         self.rewrite_clock_reset()
@@ -450,6 +683,11 @@ class Converter:
         self.fix_pcie()
         self.add_wifi_power_hog()
         self.enable_debug_uart()
+        self.fix_usb_hosts()
+        self.fix_usb3_children()
+        self.fix_power_domains()
+        self.fix_otp()
+        self.fix_cpu_opp()
         return self.stats
 
 
@@ -476,7 +714,7 @@ def verify_output(blob, orig_root):
                 cells = cv.clock_providers[ph]
                 args = arr[i + 1:i + 1 + cells]
                 if ph == cv.cru_phandle and cells == 1:
-                    if args[0] not in CLK_MAP.values():
+                    if args[0] not in VALID_CLK_IDS:
                         bad.append((n.path(), prop, hex(args[0])))
                 i += 1 + cells
         raw = n.get("resets")
@@ -491,11 +729,49 @@ def verify_output(blob, orig_root):
             cells = cv.reset_providers[ph]
             args = arr[i + 1:i + 1 + cells]
             if ph == cv.cru_phandle and cells == 1:
-                if args[0] not in RST_MAP.values() and node_is_available(n):
+                if args[0] not in VALID_RST_IDS and node_is_available(n):
                     bad.append((n.path(), "resets", hex(args[0])))
             i += 1 + cells
     if bad:
         raise SystemExit("verify failed, unmapped mainline IDs remain: %r" % bad[:10])
+    # every string / string-list property we emit must be NUL terminated
+    for n in nodes:
+        for prop in STRING_PROPS:
+            raw = n.get(prop)
+            if raw and raw[-1] != 0:
+                raise SystemExit("verify failed: %s/%s lacks trailing NUL (%r)"
+                                 % (n.path(), prop, raw[:48]))
+    # targeted invariants for the USB / OTP / CPU fixes
+    for n in nodes:
+        if n.name in Converter.USB2_HOST_NODES:
+            raw = n.get("clocks")
+            arr = struct.unpack(">%dI" % (len(raw) // 4), raw)
+            if MAINLINE_ACLK_USB not in arr:
+                raise SystemExit("verify failed: %s missing ACLK_USB" % n.path())
+        compats = prop_str(n, "compatible")
+        if "snps,dwc3" in compats and n.get("clocks") is None:
+            raise SystemExit("verify failed: %s has no clocks" % n.path())
+        if "rockchip,rk3588-otp" in compats:
+            names = [x for x in n.get("clock-names").split(b"\0") if x]
+            if names != [b"otp", b"apb_pclk", b"phy", b"arb"]:
+                raise SystemExit("verify failed: %s OTP clock-names %r"
+                                 % (n.path(), names))
+        if n.name == "wifi-power-hog" and len(n.get("gpios") or b"") != 12:
+            raise SystemExit("verify failed: wifi-power-hog gpios is not 3 cells")
+        if n.parent is not None and n.parent.name == "cpus" \
+                and n.name.startswith("cpu@") \
+                and n.get("operating-points-v2") is not None:
+            raise SystemExit("verify failed: %s still has operating-points-v2"
+                             % n.path())
+    pd = None
+    for n in nodes:
+        if n.name == "power-domain@31":
+            pd = n
+    if pd is None:
+        raise SystemExit("verify failed: power-domain@31 missing")
+    pdraw = struct.unpack(">%dI" % (len(pd.get("clocks")) // 4), pd.get("clocks"))
+    if MAINLINE_ACLK_USB not in pdraw:
+        raise SystemExit("verify failed: power-domain@31 missing ACLK_USB")
     orig_nodes = list(iter_nodes(orig_root))
     # wifi hog adds exactly one node
     if len(nodes) != len(orig_nodes) + 1:
@@ -524,6 +800,11 @@ def main():
     print("  PCIe nodes fixed    : %d" % stats["pcie_fixed"])
     print("  WiFi hog added      : %d" % stats["wifi_hog_added"])
     print("  debug UART enabled  : %d" % stats["uart_enabled"])
+    print("  USB2 hosts fixed    : %d" % stats["usb_hosts_fixed"])
+    print("  USB3 clocks fixed   : %d" % stats["usb3_fixed"])
+    print("  PD clocks added     : %d" % stats["pd_clocks_added"])
+    print("  OTP nodes fixed     : %d" % stats["otp_fixed"])
+    print("  CPU OPP detached    : %d" % stats["cpu_opp_removed"])
     print("  unmapped kept (off) : %d" % stats["unmapped_skipped"])
 
 
