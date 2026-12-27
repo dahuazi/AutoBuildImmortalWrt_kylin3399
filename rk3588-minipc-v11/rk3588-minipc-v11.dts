@@ -13,7 +13,9 @@
  *   - USB3 host on fc000000 (VBUS GPIO3_C0), USB3 host on fc400000 and
  *     fcd00000, USB2 hosts with VBUS GPIO3_C1 + hub/port enables
  *   - NPU buck RK8602 on i2c2 (feaa0000), RTC interrupt GPIO0_D4
- *   - WiFi PCIe AP6275P poweren GPIO3_B1 / wake GPIO3_A7,
+ *   - WiFi PCIe AP6275P poweren GPIO3_B1 (gpio-hog early high, plus
+ *     regulator-always-on/boot-on for vcc3v3_pcie30 GPIO3_C3 so the M.2
+ *     slot is powered before PCIe enumeration), wake GPIO3_A7,
  *     BT on UART8 (reset GPIO3_A6, wake GPIO3_A1, IRQ GPIO3_A0),
  *     LED GPIO3_B7
  *   - eMMC HS400, SD card, HDMI0 only (enable GPIO4_B1), SATA2
@@ -30,6 +32,7 @@
 	#address-cells = <0x02>;
 	#size-cells = <0x02>;
 	model = "Rockchip RK3588 MINI PC V11 Board";
+	rkweb,iwrt-dtb-rev = "20261227-wifi";
 	aliases {
 		csi2dcphy0 = "/csi2-dcphy0";
 		csi2dcphy1 = "/csi2-dcphy1";
@@ -10874,6 +10877,8 @@
 		startup-delay-us = <0x1388>;
 		vin-supply = <381>;
 		phandle = <0x1e9>;
+		regulator-always-on;
+		regulator-boot-on;
 	};
 	hdmiin-dc {
 		compatible = "rockchip,dummy-codec";

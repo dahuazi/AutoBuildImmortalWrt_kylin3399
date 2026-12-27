@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Post-process an ImmortalWrt Rockchip (RK3588) image for rk3588-minipc-v11:
 #   1. replace the board DTB embedded in the FIT kernel (boot partition kernel.img)
+#   2. install the board's rkweb U-Boot (idbloader + minipc-v11-uboot.img) in
+#      place of the generic-rk3588 U-Boot from the ImageBuilder base image
 # The base image is an unmodified ImageBuilder output for a RK3588 profile
-# (default: radxa_rock-5b-plus) which already carries the generic-rk3588
-# U-Boot (idbloader @0x8000 + u-boot.itb @0x800000) and the pine64-img layout,
-# so only the DTB inside kernel.img and the output filename change.
+# (default: radxa_rock-5b-plus) which already carries the OpenWrt MBR layout
+# (ext4 "kernel" partition 1 with kernel.img/boot.scr + rootfs partition 2),
+# so the patched image keeps that layout and only kernel.img + the bootloader
+# area are rewritten. The rkweb U-Boot (built for rk3588-minipc-v11) natively
+# boots this OpenWrt MBR layout: it loads /kernel.img from mmc 0:1 and patches
+# the IWRT DTB (matching "rkweb,iwrt-dtb-rev"), and also provides the web
+# flasher / boot menu.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +80,7 @@ trap cleanup EXIT
 DISK="$WORK/disk.img"
 
 # ---------------------------------------------------------------------------
-echo "[1/6] Decompressing $IMAGE_GZ ..."
+echo "[1/7] Decompressing $IMAGE_GZ ..."
 # The image is gzip (ImmortalWrt appends JSON sysupgrade metadata after the
 # gzip stream), so stop at the end of the first gzip member.
 python3 - "$IMAGE_GZ" "$DISK" <<'PY'
@@ -96,7 +102,7 @@ print('decompressed image size: %d bytes' % os.path.getsize(dst))
 PY
 
 # ---------------------------------------------------------------------------
-echo "[2/6] Checking base image layout (MBR + generic-rk3588 U-Boot) ..."
+echo "[2/7] Checking base image layout (MBR + Rockchip bootloader) ..."
 python3 - "$DISK" <<'PY'
 import struct, sys
 disk = sys.argv[1]
@@ -116,11 +122,11 @@ if idb != b'RKNS':
     sys.exit('ERROR: no RKNS idbloader magic at 0x8000 (not a Rockchip image?)')
 if itb != b'\xd0\x0d\xfe\xed':
     sys.exit('ERROR: no FIT/FDT magic at 0x800000 (generic-rk3588 u-boot.itb missing?)')
-print('base U-Boot (generic-rk3588) present at 0x8000 / 0x800000, kept unchanged')
+print('base image OK: Rockchip idbloader/u-boot present at 0x8000 / 0x800000 (will be replaced by rkweb U-Boot)')
 PY
 
 # ---------------------------------------------------------------------------
-echo "[3/6] Mounting boot partition and repacking FIT kernel ..."
+echo "[3/7] Mounting boot partition and repacking FIT kernel ..."
 LOOPDEV="$(sudo losetup -f --show -P "$DISK")"
 echo "loop device: $LOOPDEV"
 for _ in $(seq 1 20); do
@@ -153,7 +159,79 @@ sudo losetup -d "$LOOPDEV"
 LOOPDEV=""
 
 # ---------------------------------------------------------------------------
-echo "[4/6] Compressing patched image ..."
+echo "[4/7] Installing rkweb U-Boot (rk3588-minipc-v11) ..."
+python3 - "$DISK" "$SCRIPT_DIR/minipc-v11-idbloader.img" "$SCRIPT_DIR/minipc-v11-uboot.img" <<'PY'
+import hashlib, os, struct, sys
+
+disk, idb_path, uboot_path = sys.argv[1:4]
+
+# Bootloader layout taken from the board's working rkweb boot image:
+#   idbloader (RKNS, 389120 B) at 0x8000, mirrored at 512 KiB steps
+#   (0x8000 + n * 0x80000, n = 0..4)
+#   u-boot FIT (minipc-v11-uboot.img, 4 MiB = two copies 2 MiB apart) at 0x800000
+# The MBR sits in the first 512 bytes and partition 1 starts far above
+# 0xC00000, so only the old generic-rk3588 U-Boot area is overwritten.
+IDB_OFF = 0x8000
+IDB_LEN = 389120
+IDB_COPIES = 5
+IDB_STRIDE = 0x80000
+UBOOT_OFF = 0x800000
+UBOOT_LEN = 4 * 1024 * 1024
+BOOTLOADER_END = UBOOT_OFF + UBOOT_LEN
+
+IDB_SHA256 = "79f4bcdb084c78b5d0676ca0123cf50666a627d9b80b111d4b98b75ee48f496a"
+UBOOT_SHA256 = "b444fc34c8a21a10f069ab1d38f5cf7e288a88208c52a4298961368c8252d77b"
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+idb = open(idb_path, "rb").read()
+uboot = open(uboot_path, "rb").read()
+
+if len(idb) != IDB_LEN or idb[:4] != b"RKNS":
+    sys.exit("ERROR: %s is not the rk3588-minipc-v11 idbloader (RKNS magic)" % idb_path)
+if sha256(idb) != IDB_SHA256:
+    sys.exit("ERROR: idbloader sha256 mismatch (%s)" % sha256(idb))
+if len(uboot) != UBOOT_LEN or uboot[:4] != b"\xd0\x0d\xfe\xed":
+    sys.exit("ERROR: %s is not the rk3588-minipc-v11 U-Boot FIT" % uboot_path)
+if sha256(uboot) != UBOOT_SHA256:
+    sys.exit("ERROR: U-Boot sha256 mismatch (%s)" % sha256(uboot))
+if b"rk3588-minipc-v11" not in uboot[:0x1000]:
+    sys.exit("ERROR: U-Boot FIT is not configured for rk3588-minipc-v11")
+
+with open(disk, "r+b") as fh:
+    fh.seek(0)
+    mbr = fh.read(512)
+    if mbr[510:512] != b"\x55\xaa":
+        sys.exit("ERROR: disk image has no MBR signature")
+    p1_lba = struct.unpack("<I", mbr[446 + 8:446 + 12])[0]
+    if p1_lba * 512 < BOOTLOADER_END:
+        sys.exit("ERROR: partition 1 at %d MiB overlaps the bootloader area (%d MiB)"
+                 % (p1_lba * 512 // 1048576, BOOTLOADER_END // 1048576))
+    for n in range(IDB_COPIES):
+        fh.seek(IDB_OFF + n * IDB_STRIDE)
+        fh.write(idb)
+    fh.seek(UBOOT_OFF)
+    fh.write(uboot)
+    fh.flush()
+    os.fsync(fh.fileno())
+    for n in range(IDB_COPIES):
+        fh.seek(IDB_OFF + n * IDB_STRIDE)
+        if fh.read(IDB_LEN) != idb:
+            sys.exit("ERROR: idbloader copy %d write-back mismatch" % n)
+    fh.seek(UBOOT_OFF)
+    if fh.read(UBOOT_LEN) != uboot:
+        sys.exit("ERROR: U-Boot write-back mismatch")
+    fh.seek(0)
+    if fh.read(512) != mbr:
+        sys.exit("ERROR: MBR was modified")
+print("rkweb U-Boot installed: idbloader x%d @0x8000+0x80000*n, U-Boot FIT @0x800000" % IDB_COPIES)
+PY
+
+# ---------------------------------------------------------------------------
+echo "[5/7] Compressing patched image ..."
 BASE_NAME="$(basename "$IMAGE_GZ")"
 NEW_NAME="$(printf '%s' "$BASE_NAME" | sed -E 's/^(.*-rockchip-armv8-).*-(squashfs|ext4)-(sysupgrade\.img\.gz)$/\1rk3588-minipc-v11-\2-\3/')"
 if [ "$NEW_NAME" = "$BASE_NAME" ] || [ -z "$NEW_NAME" ]; then
@@ -168,7 +246,7 @@ else
 fi
 mv "$OUT_IMAGE.tmp" "$OUT_IMAGE"
 
-echo "[5/6] Done: $OUT_IMAGE"
+echo "[6/7] Done: $OUT_IMAGE"
 ls -lh "$OUT_IMAGE"
 sha256sum "$OUT_IMAGE"
-echo "[6/6] rk3588-minipc-v11 image is ready."
+echo "[7/7] rk3588-minipc-v11 image is ready."
