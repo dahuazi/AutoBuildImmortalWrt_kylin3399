@@ -283,12 +283,24 @@ jobs:
             echo "Renamed to: $NEW_NAME"
           done
 
+      # Release 的介绍（标题 + 正文）只在首次创建 ophub Release 时写入 n1/box.md；
+      # 已存在时不再覆盖，页面上的手动修改会在后续编译后保留。
+      - name: Ensure ophub release exists (fixed intro on creation only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view ophub --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "✅ Release ophub 已存在，保留现有标题与介绍"
+          else
+            gh release create ophub --repo "$GITHUB_REPOSITORY" \
+              --title "ImmortalWrt for boxs" \
+              --notes-file "${{ github.workspace }}/n1/box.md"
+          fi
+
       - name: Upload firmware to GitHub Releases
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ophub
-          name: ImmortalWrt for boxs
-          body_path: ${{ github.workspace }}/n1/box.md
           files: |
             ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
         env:
