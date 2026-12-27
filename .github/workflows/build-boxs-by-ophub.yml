@@ -28,7 +28,7 @@ on:
           - 6.6.y
           - 6.12.y
       openwrt_board:
-        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / h88k=HINLINK H88K / h88k-v3=HINLINK H88K V3 / rk3588-minipc-v11=RK3588 MINI PC V11 独立构建)"
+        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / h88k=HINLINK H88K / h88k-v3=HINLINK H88K V3 / rk3588-minipc-v11=RK3588 MINI PC V11: 与 h88k 同流程打包，替换 rk3588-minipc-v11 DTB 与 rkweb U-Boot)"
         required: false
         default: "bdkj-bd-one"
         type: choice
@@ -92,8 +92,8 @@ permissions:
 
 jobs:
   build:
-    # rk3588-minipc-v11 走独立的 ImageBuilder 构建任务 (ophub 机型库无此板型)
-    if: ${{ inputs.openwrt_board != 'rk3588-minipc-v11' }}
+    # rk3588-minipc-v11 与 h88k 共用同一套打包流程 (ophub flippy 6.18 内核 + GPT 布局)，
+    # 仅在打包后把 DTB 换成 rk3588-minipc-v11.dtb、把 U-Boot 换成板载 rkweb U-Boot
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
@@ -103,6 +103,22 @@ jobs:
         run: |
           chmod +x ${{ github.workspace }}/n1/build.sh
           chmod +x ${{ github.workspace }}/rk3568-bendian-one/patch-ophub-dtb.sh
+          chmod +x ${{ github.workspace }}/rk3588-minipc-v11/fix_dtb.py
+          chmod +x ${{ github.workspace }}/rk3588-minipc-v11/box-patch.py
+
+      - name: Prepare build options
+        run: |
+          board="${{ inputs.openwrt_board }}"
+          if [ "$board" = "rk3588-minipc-v11" ]; then
+            echo "OPHUB_BOARD=h88k" >> "$GITHUB_ENV"
+            echo "IS_RK3588_MINIPC_V11=true" >> "$GITHUB_ENV"
+            echo "底包打包板型: h88k (RK3588 flippy) -> 之后替换 DTB 为 rk3588-minipc-v11.dtb 并写入 rkweb U-Boot"
+            mkdir -p custom
+            echo "${{ inputs.custom_router_ip }}" > custom/custom_router_ip.txt
+          else
+            echo "OPHUB_BOARD=$board" >> "$GITHUB_ENV"
+            echo "IS_RK3588_MINIPC_V11=false" >> "$GITHUB_ENV"
+          fi
 
       - name: Debug workspace contents
         run: ls -R
@@ -133,6 +149,12 @@ jobs:
           
           IFS=',' read -r -a profile_array <<< "$profiles"
           
+          # rk3588-minipc-v11 支持在 UI 指定管理地址: 把 custom_router_ip.txt 放进 rootfs /etc/config
+          extra_mounts=()
+          if [ "${{ inputs.openwrt_board }}" = "rk3588-minipc-v11" ]; then
+            extra_mounts+=(-v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config")
+          fi
+          
           for profile in "${profile_array[@]}"; do
             echo "Building for profile: $profile"
             
@@ -145,6 +167,7 @@ jobs:
               -v "${{ github.workspace }}/n1/banner:/home/build/immortalwrt/files/mnt/banner" \
               -v "${{ github.workspace }}/n1/imm.config:/home/build/immortalwrt/.config" \
               -v "${{ github.workspace }}/n1/build.sh:/home/build/immortalwrt/build.sh" \
+              "${extra_mounts[@]}" \
               -e PROFILE=$profile \
               -e INCLUDE_DOCKER=$include_docker \
               -e ROOTFS_PARTSIZE=$rootfs_partsize \
@@ -175,7 +198,7 @@ jobs:
         uses: ophub/amlogic-s9xxx-openwrt@main
         with:
           openwrt_path: ${{ steps.find_rootfs.outputs.file }}
-          openwrt_board: ${{ inputs.openwrt_board }}
+          openwrt_board: ${{ env.OPHUB_BOARD }}
           openwrt_kernel: ${{ inputs.openwrt_kernel }}
           auto_kernel: true
           kernel_repo: "ophub/kernel"
@@ -193,6 +216,43 @@ jobs:
               --image-gz "$FILE" \
               --dtb rk3568-bendian-one/rk3568-bd-one.dtb
           done
+
+      # rk3588-minipc-v11: 与 h88k 同一套 ophub 打包产物 (GPT + ext4 boot + btrfs rootfs)，
+      # 仅把启动分区里的 DTB 换成转换后的 rk3588-minipc-v11.dtb，
+      # 并把 0x8000 的 idbloader 与 0x800000 的 U-Boot 换成板载 rkweb U-Boot
+      - name: Patch rk3588-minipc-v11 image (DTB + rkweb U-Boot)
+        if: ${{ inputs.openwrt_board == 'rk3588-minipc-v11' }}
+        run: |
+          set -e
+          assets="$RUNNER_TEMP/rk3588-minipc-v11-assets"
+          mkdir -p "$assets"
+          python3 rk3588-minipc-v11/fix_dtb.py \
+            rk3588-minipc-v11/rk3588-minipc-v11.dtb \
+            "$assets/rk3588-minipc-v11.dtb"
+          sha256sum rk3588-minipc-v11/rk3588-minipc-v11.dtb \
+            "$assets/rk3588-minipc-v11.dtb" \
+            rk3588-minipc-v11/minipc-v11-idbloader.img \
+            rk3588-minipc-v11/minipc-v11-uboot.img
+
+          if ! command -v debugfs >/dev/null 2>&1 || ! command -v e2fsck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq e2fsprogs
+          fi
+
+          image="$(find "${{ env.PACKAGED_OUTPUTPATH }}" -maxdepth 1 -type f -name '*.img.gz' | head -n1)"
+          if [ -z "$image" ] || [ ! -f "$image" ]; then
+            echo "❌ 未找到 ophub 打包输出的 .img.gz"
+            ls -la "${{ env.PACKAGED_OUTPUTPATH }}" || true
+            exit 1
+          fi
+          echo "h88k 底包镜像: $image"
+
+          python3 rk3588-minipc-v11/box-patch.py \
+            --image-gz "$image" \
+            --dtb "$assets/rk3588-minipc-v11.dtb" \
+            --idbloader rk3588-minipc-v11/minipc-v11-idbloader.img \
+            --uboot rk3588-minipc-v11/minipc-v11-uboot.img
+          echo "✅ rk3588-minipc-v11 固件已替换 DTB 与 rkweb U-Boot"
 
       - name: Rename .img.gz files
         id: rename
@@ -235,169 +295,3 @@ jobs:
             ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # ---------------------------------------------------------------------------
-  # RK3588 MINI PC V11 (compatible: rockchip,rk3588-minipc-v11)
-  # ophub 机型库/内核库没有该板型，因此单独走 RK3588 ImageBuilder (radxa_rock-5b-plus
-  # 底包) + DTB 转换 + FIT kernel.img 重打包 + 写入 rkweb U-Boot (minipc-v11-uboot.img)
-  # 的构建流程，与 build-rk3588-minipc-v11.yml 一致。
-  # ---------------------------------------------------------------------------
-  build-rk3588-minipc-v11:
-    if: ${{ inputs.openwrt_board == 'rk3588-minipc-v11' }}
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Set executable permissions
-        run: |
-          chmod +x rockchip/build24.sh rockchip/build25.sh
-          chmod +x rk3588-minipc-v11/patch-image.sh rk3588-minipc-v11/fit_repack.py rk3588-minipc-v11/fix_dtb.py
-
-      - name: Save Custom Router IP into OpenWrt files
-        run: |
-          mkdir -p "${{ github.workspace }}/custom"
-          echo "${{ inputs.custom_router_ip }}" > "${{ github.workspace }}/custom/custom_router_ip.txt"
-          echo "您设置的 Rockchip 软路由管理地址是:${{ inputs.custom_router_ip }}"
-
-      - name: Prepare build options
-        run: |
-          version="${{ inputs.luci_version }}"
-          case "$version" in
-            24.10.*)
-              echo "SERIES=24.10" >> "$GITHUB_ENV"
-              echo "BUILD_SCRIPT=rockchip/build24.sh" >> "$GITHUB_ENV"
-              echo "CONFIG_FILE=rockchip/imm.config" >> "$GITHUB_ENV"
-              custom_file="shell/custom-packages.sh"
-              ;;
-            *)
-              echo "SERIES=25.12" >> "$GITHUB_ENV"
-              echo "BUILD_SCRIPT=rockchip/build25.sh" >> "$GITHUB_ENV"
-              echo "CONFIG_FILE=rockchip/imm25.config" >> "$GITHUB_ENV"
-              custom_file="shell/apk-custom-packages.sh"
-              ;;
-          esac
-          echo "CUSTOM_FILE=$custom_file" >> "$GITHUB_ENV"
-
-          if [ "${{ inputs.enable_store }}" = "true" ]; then
-            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-app-store"' >> "$custom_file"
-            echo "✅ 已追加 luci-app-store"
-          else
-            echo "❎ 未启用 luci-app-store"
-          fi
-
-          if [ "${{ inputs.include_docker }}" = "yes" ]; then
-            echo 'CUSTOM_PACKAGES="$CUSTOM_PACKAGES docker"' >> "$custom_file"
-            echo "✅ 已为 rk3588-minipc-v11 补充 docker 组件 ($custom_file)"
-          fi
-
-      - name: Building ImmortalWrt for rk3588-minipc-v11
-        run: |
-          profile="radxa_rock-5b-plus"
-          include_docker="${{ inputs.include_docker }}"
-          rootfs_partsize="${{ inputs.rootfs_partsize }}"
-          echo "底包机型: $profile -> 目标设备: rk3588-minipc-v11"
-          # RK3588 MINI PC V11 硬件所需内核模块/固件:
-          #   RTL8111 (PCIe, r8169) / AP6275P (PCIe, BCM43752 brcmfmac) /
-          #   SATA (dwc-ahci) / NVMe / USB 存储 / 常用文件系统
-          device_packages="kmod-ata-ahci-dwc kmod-usb-storage kmod-r8169 kmod-brcmfmac brcmfmac-firmware-43752-pcie brcmfmac-nvram-43752-pcie kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3"
-          docker run --rm -i \
-              --user root \
-              -v "${{ github.workspace }}/bin:/home/build/immortalwrt/bin" \
-              -v "${{ github.workspace }}/files:/home/build/immortalwrt/files" \
-              -v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config" \
-              -v "${{ github.workspace }}/arch/arch.conf:/home/build/immortalwrt/files/etc/opkg/arch.conf" \
-              -v "${{ github.workspace }}/${{ env.CONFIG_FILE }}:/home/build/immortalwrt/.config" \
-              -v "${{ github.workspace }}/shell:/home/build/immortalwrt/shell" \
-              -v "${{ github.workspace }}/${{ env.BUILD_SCRIPT }}:/home/build/immortalwrt/build.sh" \
-              -e PROFILE=$profile \
-              -e INCLUDE_DOCKER=$include_docker \
-              -e ROOTFS_PARTSIZE=$rootfs_partsize \
-              -e EXTRA_PACKAGES="$device_packages" \
-              -e ENABLE_PPPOE=no \
-              -e PPPOE_ACCOUNT="" \
-              -e PPPOE_PASSWORD="" \
-          immortalwrt/imagebuilder:rockchip-armv8-openwrt-${{ inputs.luci_version }} /bin/bash /home/build/immortalwrt/build.sh
-
-      - name: Prepare rk3588-minipc-v11 DTB
-        run: |
-          assets="$RUNNER_TEMP/minipc-v11-assets"
-          mkdir -p "$assets"
-          # 将仓库内置的 rk3588-minipc-v11.dtb (由 ImmortalWrt rk3588-rock-5b.dtb
-          # 结合本板硬件接线适配而来) 转换为主线内核可用的 DTB:
-          #   CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、
-          #   WiFi 上电 GPIO hog 修正、调试串口启用、USB2 host 补 ACLK_USB、
-          #   USB3 时钟下移、PD_USB 补 ACLK_USB、OTP 时钟复位规范化、CPU OPP 表移除
-          python3 rk3588-minipc-v11/fix_dtb.py \
-            rk3588-minipc-v11/rk3588-minipc-v11.dtb \
-            "$assets/rk3588-minipc-v11.dtb"
-          sha256sum rk3588-minipc-v11/rk3588-minipc-v11.dtb "$assets/rk3588-minipc-v11.dtb"
-          sha256sum rk3588-minipc-v11/minipc-v11-idbloader.img rk3588-minipc-v11/minipc-v11-uboot.img
-          echo "ASSETS_DIR=$assets" >> "$GITHUB_ENV"
-
-      - name: Install u-boot-tools (mkimage)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq u-boot-tools
-
-      - name: Patch image (replace DTB in FIT kernel.img + install rkweb U-Boot)
-        run: |
-          image="$(find bin/targets/rockchip/armv8 -maxdepth 1 -type f -name '*.img.gz' | head -n1)"
-          if [ -z "$image" ] || [ ! -f "$image" ]; then
-            echo "❌ 未找到 ImageBuilder 输出的 .img.gz"
-            ls -la bin/targets/rockchip/armv8 || true
-            exit 1
-          fi
-          echo "底包镜像: $image"
-          rk3588-minipc-v11/patch-image.sh \
-            --image-gz "$image" \
-            --out-dir output \
-            --version "${{ inputs.luci_version }}" \
-            --dtb "$ASSETS_DIR/rk3588-minipc-v11.dtb"
-          ls -lh output/
-
-      - name: Create info
-        run: |
-          cat > "${{ github.workspace }}/router-info.md" <<EOF
-          ## 📡 rk3588-minipc-v11 (RK3588 MINI PC V11) 固件信息
-
-          - ✳️ **设备型号**: RK3588 MINI PC V11 (RK3588, compatible: rockchip,rk3588-minipc-v11)
-          - 🧩 **ImmortalWrt 版本**: ${{ inputs.luci_version }}
-          - 📦 **底包机型**: radxa_rock-5b-plus (RK3588 ImageBuilder，仅取其 OpenWrt MBR 分区布局与 rootfs)
-          - 🏠 **后台地址**: ${{ inputs.custom_router_ip }}
-          - 👤 **用户名**: root
-          - 🔑 **密码**: 无
-          - 🌐 **网口布局**: eth0 = 板载 GMAC (fe1b0000, RTL8211F, LAN)；eth1 = PCIe RTL8111 (fe190000, r8169, WAN，检测到时启用)
-          - 📶 **无线**: AP6275P (PCIe BCM43752, brcmfmac + 43752 固件/nvram)，已通过 GPIO3_B1 hog 上电
-          - 💾 **存储**: eMMC (fe2e0000) 启动；SATA (fe230000) / NVMe / USB 存储均已内建模块支持
-          - 🥾 **引导文件**: rkweb U-Boot (minipc-v11-uboot.img, idbloader @0x8000 + U-Boot FIT @0x800000)
-            - 由 patch-image.sh 写入，替换底包自带的 generic-rk3588 U-Boot
-            - 原生支持 OpenWrt MBR 布局 (mmc 0:1 ext4 /kernel.img -> bootm)，另带 web 刷机与启动菜单
-            - 烧录：解压 .img.gz 后从偏移 0x0 整盘写入 eMMC/SD (RKDevTool 升级固件 / rkdeveloptool wl 0)
-            - ⚠️ 必须整盘写入（包含 0x8000 的 idbloader 与 0x800000 的 U-Boot），不能只写分区，也不要再用 web flasher 局部刷写
-            - ⚠️ 若 eMMC 之前刷过 rkweb-16m / fnos 等 GPT 布局镜像，末尾会残留旧 GPT 备份；rkweb U-Boot 开机执行 "Repair the Primary gpt table" 后会用旧 GPT 覆盖 MBR，导致找不到 /kernel.img。首次切换请先用 RKDevTool 擦除Flash（或 rkdeveloptool ef）整盘擦除，再刷本镜像
-            - 正常启动的 TTL 特征：SPL 与 U-Boot 均为 Dec 27 2026 09:14:29，且不再出现 Repair the Primary gpt table OK!；此后可正常升级 MBR 布局固件
-            - 切勿在刷完后再单独刷 minipc-v11-rkweb-16m*.img（会把分区表改回工厂 GPT 布局）
-          - 🌳 **设备树**: 由 rk3588-minipc-v11/rk3588-minipc-v11.dtb 经 fix_dtb.py 转换后打入 kernel.img FIT
-            (CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、WiFi 上电 hog、ttyS2 调试串口启用、USB ACLK_USB 补齐、OTP 规范化、CPU OPP 移除；
-            保留 `rkweb,iwrt-dtb-rev = "20261227-wifi"`，供 rkweb U-Boot 做 IWRT DTB 适配)
-          - 🛠️ **触发入口**: build-boxs-by-ophub.yml (openwrt_board=rk3588-minipc-v11)
-          EOF
-
-          if [ "${{ inputs.include_docker }}" == "yes" ]; then
-            echo -e "\n#### 默认带docker" >> "${{ github.workspace }}/router-info.md"
-          else
-            echo -e "\n#### 不带docker" >> "${{ github.workspace }}/router-info.md"
-          fi
-
-      - name: Upload firmware to GitHub Releases
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: rk3588-minipc-v11
-          name: ImmortalWrt-Rockchip-rk3588-minipc-v11
-          body_path: ${{ github.workspace }}/router-info.md
-          files: |
-            ${{ github.workspace }}/output/*.img.gz
-          token: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN || secrets.GITHUB_TOKEN }}
