@@ -28,7 +28,7 @@ on:
           - 6.6.y
           - 6.12.y
       openwrt_board:
-        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / h88k=HINLINK H88K / h88k-v3=HINLINK H88K V3 / rk3588-minipc-v11=RK3588 MINI PC V11: 与 h88k 同流程打包，替换 rk3588-minipc-v11 DTB 与 rkweb U-Boot)"
+        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / h88k=HINLINK H88K / h88k-v3=HINLINK H88K V3 / rk3588-minipc-v11=RK3588 MINI PC V11: 用 rock5b 底包 (kernel_rk3588 6.12.81 内核) 打包，替换 rk3588-minipc-v11 DTB 与 rkweb U-Boot)"
         required: false
         default: "bdkj-bd-one"
         type: choice
@@ -92,8 +92,9 @@ permissions:
 
 jobs:
   build:
-    # rk3588-minipc-v11 与 h88k 共用同一套打包流程 (ophub flippy 6.18 内核 + GPT 布局)，
-    # 仅在打包后把 DTB 换成 rk3588-minipc-v11.dtb、把 U-Boot 换成板载 rkweb U-Boot
+    # rk3588-minipc-v11 复用 ophub 的 rock5b 打包流程 (kernel_rk3588 6.12.81 + GPT 布局；
+    # 该 DTB 在 6.18 内核上工作不正常)，仅在打包后把 DTB 换成 rk3588-minipc-v11.dtb、
+    # 把 U-Boot 换成板载 rkweb U-Boot
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
@@ -110,13 +111,19 @@ jobs:
         run: |
           board="${{ inputs.openwrt_board }}"
           if [ "$board" = "rk3588-minipc-v11" ]; then
-            echo "OPHUB_BOARD=h88k" >> "$GITHUB_ENV"
+            # rock5b 在 ophub 机型库中属于 rk3588/all（kernel_rk3588: 6.1.y / 6.12.y），
+            # 固定用 6.12.81：auto_kernel=false + 具体版本号，避免自动升到 6.18
+            echo "OPHUB_BOARD=rock5b" >> "$GITHUB_ENV"
+            echo "OPHUB_KERNEL=6.12.81" >> "$GITHUB_ENV"
+            echo "OPHUB_AUTO_KERNEL=false" >> "$GITHUB_ENV"
             echo "IS_RK3588_MINIPC_V11=true" >> "$GITHUB_ENV"
-            echo "底包打包板型: h88k (RK3588 flippy) -> 之后替换 DTB 为 rk3588-minipc-v11.dtb 并写入 rkweb U-Boot"
+            echo "底包打包板型: rock5b (kernel_rk3588 6.12.81) -> 之后替换 DTB 为 rk3588-minipc-v11.dtb 并写入 rkweb U-Boot"
             mkdir -p custom
             echo "${{ inputs.custom_router_ip }}" > custom/custom_router_ip.txt
           else
             echo "OPHUB_BOARD=$board" >> "$GITHUB_ENV"
+            echo "OPHUB_KERNEL=${{ inputs.openwrt_kernel }}" >> "$GITHUB_ENV"
+            echo "OPHUB_AUTO_KERNEL=true" >> "$GITHUB_ENV"
             echo "IS_RK3588_MINIPC_V11=false" >> "$GITHUB_ENV"
           fi
 
@@ -199,8 +206,8 @@ jobs:
         with:
           openwrt_path: ${{ steps.find_rootfs.outputs.file }}
           openwrt_board: ${{ env.OPHUB_BOARD }}
-          openwrt_kernel: ${{ inputs.openwrt_kernel }}
-          auto_kernel: true
+          openwrt_kernel: ${{ env.OPHUB_KERNEL }}
+          auto_kernel: ${{ env.OPHUB_AUTO_KERNEL }}
           kernel_repo: "ophub/kernel"
           kernel_usage: flippy
           builder_name: ${{ inputs.builder_name }}
@@ -217,24 +224,21 @@ jobs:
               --dtb rk3568-bendian-one/rk3568-bd-one.dtb
           done
 
-      # rk3588-minipc-v11: 与 h88k 同一套 ophub 打包产物 (GPT + ext4 boot + btrfs rootfs)，
-      # 仅把启动分区里的 DTB 换成转换后的 rk3588-minipc-v11.dtb，
-      # 并把 0x8000 的 idbloader 与 0x800000 的 U-Boot 换成板载 rkweb U-Boot
+      # rk3588-minipc-v11: ophub rock5b 打包产物 (kernel_rk3588 6.12.81, GPT + ext4 boot + btrfs rootfs)，
+      # 仅把启动分区里的 DTB 换成 rk3588-minipc-v11.dtb，并把 0x8000 的 idbloader 与
+      # 0x800000 的 U-Boot 换成板载 rkweb U-Boot。
+      # 注意: kernel_rk3588 的 6.12 内核是 vendor CRU 风格 (其自带 dtb 的时钟号与原始
+      # vendor DTB 一致)，这里必须直接用原始 rk3588-minipc-v11.dtb，不能经过 fix_dtb.py
+      # 转成主线编号 (fix_dtb.py 只用于 ImageBuilder 主线 6.6 内核的旧流程)。
       - name: Patch rk3588-minipc-v11 image (DTB + rkweb U-Boot)
         if: ${{ inputs.openwrt_board == 'rk3588-minipc-v11' }}
         run: |
           set -e
-          assets="$RUNNER_TEMP/rk3588-minipc-v11-assets"
-          mkdir -p "$assets"
-          python3 rk3588-minipc-v11/fix_dtb.py \
-            rk3588-minipc-v11/rk3588-minipc-v11.dtb \
-            "$assets/rk3588-minipc-v11.dtb"
           sha256sum rk3588-minipc-v11/rk3588-minipc-v11.dtb \
-            "$assets/rk3588-minipc-v11.dtb" \
             rk3588-minipc-v11/minipc-v11-idbloader.img \
             rk3588-minipc-v11/minipc-v11-uboot.img
 
-          if ! command -v debugfs >/dev/null 2>&1 || ! command -v e2fsck >/dev/null 2>&1; then
+          if ! command -v e2fsck >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq e2fsprogs
           fi
@@ -245,11 +249,11 @@ jobs:
             ls -la "${{ env.PACKAGED_OUTPUTPATH }}" || true
             exit 1
           fi
-          echo "h88k 底包镜像: $image"
+          echo "rock5b 底包镜像: $image"
 
           python3 rk3588-minipc-v11/box-patch.py \
             --image-gz "$image" \
-            --dtb "$assets/rk3588-minipc-v11.dtb" \
+            --dtb rk3588-minipc-v11/rk3588-minipc-v11.dtb \
             --idbloader rk3588-minipc-v11/minipc-v11-idbloader.img \
             --uboot rk3588-minipc-v11/minipc-v11-uboot.img
           echo "✅ rk3588-minipc-v11 固件已替换 DTB 与 rkweb U-Boot"

@@ -1,34 +1,42 @@
 #!/usr/bin/env python3
-"""Turn an ophub h88k box image into an rk3588-minipc-v11 box image.
+"""Turn an ophub rock5b box image into an rk3588-minipc-v11 box image.
 
-The rk3588-minipc-v11 firmware uses exactly the same build flow as h88k:
+The rk3588-minipc-v11 firmware reuses the ophub box flow (same as h88k), but
+with a Linux 6.12 kernel -- the rk3588-minipc-v11 DTB does not work properly
+with 6.18:
 
     ImageBuilder (armsr-armv8 generic rootfs)
-      -> ophub/amlogic-s9xxx-openwrt packaging (flippy 6.18 kernel, btrfs rootfs)
+      -> ophub/amlogic-s9xxx-openwrt packaging
+         (board rock5b -> kernel_rk3588 flippy 6.12.81, btrfs rootfs)
       -> GPT layout:
            raw  : idbloader @0x8000 + U-Boot FIT @0x800000
-           p0   : ext4 boot partition @16MiB  (boot.scr / armbianEnv.txt / Image /
-                  uInitrd / dtb/rockchip/...)
-           p1   : btrfs rootfs @400MiB
+           p0   : ext4 boot partition @16MiB (boot.scr / armbianEnv.txt /
+                  Image / uInitrd / dtb/rockchip/...)
+           p1   : btrfs rootfs
 
 Only two things are board specific and get replaced here:
 
-  1. DTB     - add the converted rk3588-minipc-v11 DTB to the ext4 boot
-               partition as /dtb/rockchip/rk3588-minipc-v11.dtb and point
-               armbianEnv.txt's fdtfile at it.
-  2. U-Boot  - replace the h88k idbloader / U-Boot FIT in the raw boot area
-               with the board's rkweb U-Boot (minipc-v11-idbloader.img and
-               minipc-v11-uboot.img).
+  1. DTB     - install the rk3588-minipc-v11 DTB in the ext4 boot partition
+               as /dtb/rockchip/rk3588-minipc-v11.dtb and point
+               armbianEnv.txt's fdtfile= at it.  Use the original vendor DTB
+               as-is: kernel_rk3588 6.12 is a vendor-CRU kernel (the DTB from
+               its own dtb package uses the same vendor clock IDs), so the
+               mainline conversion of fix_dtb.py must NOT be applied here.
+  2. U-Boot  - replace the base board's idbloader / U-Boot FIT in the raw
+               boot area with the board's rkweb U-Boot (minipc-v11-idbloader.img
+               and minipc-v11-uboot.img).
 
-The GPT, kernel, modules and rootfs stay untouched.  Requires e2fsprogs
-(`debugfs`, `e2fsck`) on the build host.
+The GPT, kernel, modules and rootfs stay untouched.  Runs on Linux: the ext4
+boot partition is loop-mounted (via sudo when not root) so armbianEnv.txt can
+be rewritten even though the new fdtfile= value is longer than the base
+board's one.  Requires e2fsprogs (e2fsck).
 """
 
 import argparse
 import gzip
 import hashlib
-import mmap
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -40,10 +48,9 @@ IDB_OFFSET = 0x8000
 UBOOT_OFFSET = 0x800000
 BOOTLOADER_AREA_END = 0x1000000  # first GPT partition starts at 16 MiB
 
-OLD_DTB_PATH = "/dtb/rockchip/rk3588-hlink-h88k.dtb"
-NEW_DTB_PATH = "/dtb/rockchip/rk3588-minipc-v11.dtb"
-OLD_FDTFILE = b"fdtfile=rockchip/rk3588-hlink-h88k.dtb"
-NEW_FDTFILE = b"fdtfile=rockchip/rk3588-minipc-v11.dtb"
+NEW_DTB_NAME = "rk3588-minipc-v11.dtb"
+NEW_DTB_DIR = "/dtb/rockchip"
+NEW_FDTFILE = "fdtfile=rockchip/" + NEW_DTB_NAME
 
 
 def log(msg):
@@ -99,10 +106,32 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
+def run_priv(args, **kw):
+    """Run a command as root (GitHub runners have passwordless sudo)."""
+    if not hasattr(os, "geteuid"):
+        die("this script must run on Linux (requires loop mount + sudo)")
+    if os.geteuid() == 0:
+        return run(args, **kw)
+    return run(["sudo", "-n"] + args, **kw)
+
+
+def rewrite_fdtfile(text):
+    """Set fdtfile= in armbianEnv.txt to the minipc DTB.
+
+    Returns (new_text, old_line_or_None, number_of_replaced_lines).
+    """
+    pat = re.compile(r"(?m)^fdtfile=([^\r\n]*)")
+    m = pat.search(text)
+    if not m:
+        return text, None, 0
+    new_text, n = pat.subn(NEW_FDTFILE, text)
+    return new_text, m.group(0), n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--image-gz", required=True, help="input ophub h88k .img.gz (replaced in place unless --out)")
-    ap.add_argument("--dtb", required=True, help="converted rk3588-minipc-v11 DTB (output of fix_dtb.py)")
+    ap.add_argument("--image-gz", required=True, help="input ophub box .img.gz (replaced in place unless --out)")
+    ap.add_argument("--dtb", required=True, help="rk3588-minipc-v11.dtb (vendor DTB, used as-is)")
     ap.add_argument("--idbloader", required=True, help="minipc-v11-idbloader.img")
     ap.add_argument("--uboot", required=True, help="minipc-v11-uboot.img (rkweb U-Boot FIT)")
     ap.add_argument("--out", default=None, help="write patched .img.gz here (default: overwrite --image-gz)")
@@ -115,9 +144,6 @@ def main():
         if not os.path.isfile(p):
             die("file not found: %s" % p)
 
-    debugfs = shutil.which("debugfs")
-    if not debugfs:
-        die("debugfs not found (install e2fsprogs)")
     e2fsck = shutil.which("e2fsck")
 
     with open(args.idbloader, "rb") as f:
@@ -184,45 +210,55 @@ def main():
                 left -= len(chunk)
         log("[3/7] extracted boot partition (%d bytes)" % boot_len)
 
-        # 4) point armbianEnv.txt fdtfile at the rk3588-minipc-v11 DTB
-        with open(boot_img, "r+b") as fb:
-            mm = mmap.mmap(fb.fileno(), 0)
-            try:
-                idx = mm.find(OLD_FDTFILE)
-                if idx < 0:
-                    if mm.find(NEW_FDTFILE) >= 0:
-                        log("[4/7] armbianEnv.txt already uses %s" % NEW_FDTFILE.decode())
-                    else:
-                        die("fdtfile= line for h88k not found in armbianEnv.txt")
-                else:
-                    if mm.find(OLD_FDTFILE, idx + 1) >= 0:
-                        die("multiple h88k fdtfile= lines found in armbianEnv.txt")
-                    mm[idx:idx + len(OLD_FDTFILE)] = NEW_FDTFILE
-                    mm.flush()
-                    log("[4/7] armbianEnv.txt: fdtfile=%s" % NEW_FDTFILE[len(b"fdtfile="):].decode())
-            finally:
-                mm.close()
+        # 4) + 5) mount the boot partition and patch armbianEnv.txt / DTB
+        mnt = os.path.join(work, "bootmnt")
+        os.makedirs(mnt, exist_ok=True)
+        r = run_priv(["mount", "-o", "loop", boot_img, mnt])
+        if r.returncode != 0:
+            die("loop mount of boot partition failed: %s"
+                % ((r.stdout or "") + (r.stderr or "")).strip())
+        try:
+            env_path = os.path.join(mnt, "armbianEnv.txt")
+            if not os.path.isfile(env_path):
+                die("armbianEnv.txt not found in boot partition")
+            with open(env_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                env_text = f.read()
+            new_text, old_line, n = rewrite_fdtfile(env_text)
+            if n == 0:
+                die("no fdtfile= line found in armbianEnv.txt")
+            log("[4/7] armbianEnv.txt: %s -> %s" % (old_line, NEW_FDTFILE))
+            if new_text != env_text:
+                env_tmp = os.path.join(work, "armbianEnv.txt")
+                with open(env_tmp, "w", encoding="utf-8", newline="") as f:
+                    f.write(new_text)
+                r = run_priv(["cp", "--", env_tmp, env_path])
+                if r.returncode != 0:
+                    die("failed to write armbianEnv.txt: %s"
+                        % ((r.stdout or "") + (r.stderr or "")).strip())
 
-        # 5) add the DTB file through debugfs (handles ext4 metadata_csum/htree)
-        log("[5/7] debugfs: replace %s" % NEW_DTB_PATH)
+            dtb_dir = os.path.join(mnt, NEW_DTB_DIR.lstrip("/"))
+            if not os.path.isdir(dtb_dir):
+                die("unexpected boot layout: %s not found" % NEW_DTB_DIR)
+            target = os.path.join(dtb_dir, NEW_DTB_NAME)
+            log("[5/7] install %s/%s" % (NEW_DTB_DIR, NEW_DTB_NAME))
+            r = run_priv(["cp", "-f", "--", dtb_path, target])
+            if r.returncode != 0:
+                die("failed to write DTB: %s" % ((r.stdout or "") + (r.stderr or "")).strip())
+            run_priv(["sync"])
 
-        def dbg(cmd):
-            r = run([debugfs, "-w", "-R", cmd, boot_img])
-            out = (r.stdout or "") + (r.stderr or "")
-            return r.returncode, out.strip()
-
-        rc, out = dbg("rm %s" % NEW_DTB_PATH)
-        log("      rm: %s" % (out.splitlines()[0] if out else "(ok)"))
-        rc, out = dbg("write %s %s" % (dtb_path, NEW_DTB_PATH))
-        low = out.lower()
-        if rc != 0 or "file not found" in low or "no space" in low or "error" in low:
-            die("debugfs write failed (rc=%d):\n%s" % (rc, out))
-        log("      write: %s" % (out.splitlines()[-1] if out else "(ok)"))
-        check = os.path.join(work, "dtb-check.bin")
-        rc, out = dbg("dump %s %s" % (NEW_DTB_PATH, check))
-        if rc != 0 or not os.path.isfile(check) or sha256_file(check) != dtb_sha:
-            die("DTB verification failed after debugfs write: %s" % out)
-        log("      verified %s sha256 %s" % (NEW_DTB_PATH, dtb_sha[:16]))
+            # read back from the mounted partition and verify
+            if sha256_file(target) != dtb_sha:
+                die("DTB verification failed after write")
+            with open(env_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                after = f.read()
+            if NEW_FDTFILE not in after:
+                die("armbianEnv.txt verification failed after write")
+            log("      verified %s sha256 %s" % (target, dtb_sha[:16]))
+        finally:
+            run_priv(["sync"])
+            r = run_priv(["umount", mnt])
+            if r.returncode != 0:
+                log("WARNING: umount failed: %s" % ((r.stdout or "") + (r.stderr or "")).strip())
 
         # 6) sanity-check the patched ext4 and write it back
         log("[6/7] e2fsck -fn boot.ext4")
