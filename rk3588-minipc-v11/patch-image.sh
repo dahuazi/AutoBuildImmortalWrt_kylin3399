@@ -238,6 +238,10 @@ if [ "$NEW_NAME" = "$BASE_NAME" ] || [ -z "$NEW_NAME" ]; then
     echo "WARN: unexpected base image name '$BASE_NAME', falling back to suffix rename" >&2
     NEW_NAME="rk3588-minipc-v11-${BASE_NAME}"
 fi
+# ImmortalWrt snapshot 镜像文件名不带版本号，这里补上前缀以免与正式版 release 资产重名
+if [ "$VERSION" = "snapshot" ]; then
+    NEW_NAME="$(printf '%s' "$NEW_NAME" | sed -E 's/^immortalwrt-/immortalwrt-snapshot-6.18-/')"
+fi
 OUT_IMAGE="$OUT_DIR/$NEW_NAME"
 if command -v pigz >/dev/null 2>&1; then
     pigz -c -6 "$DISK" > "$OUT_IMAGE.tmp"
