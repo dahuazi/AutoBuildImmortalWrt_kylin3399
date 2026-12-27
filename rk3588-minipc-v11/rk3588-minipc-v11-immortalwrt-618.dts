@@ -6,7 +6,7 @@
 	#address-cells = <0x02>;
 	#size-cells = <0x02>;
 	model = "Rockchip RK3588 MINI PC V11 Board";
-	rkweb,iwrt-dtb-rev = "20261227-mainline618";
+	rkweb,iwrt-dtb-rev = "20261227-mainline618-3";
 
 	aliases {
 		gpio0 = "/pinctrl/gpio@fd8a0000";
@@ -2449,13 +2449,13 @@
 		pinctrl-names = "default";
 		resets = <0x21 0x118 0x21 0x116 0x21 0x117 0x21 0x119 0x21 0x11a>;
 		reset-names = "core\0bus\0axi\0block\0timer";
-		supports-cqe;
 		status = "okay";
 		bus-width = <0x08>;
 		no-sdio;
 		no-sd;
 		non-removable;
-		mmc-hs400-1_8v;
+		mmc-ddr-1_8v;
+		mmc-hs200-1_8v;
 	};
 
 	rng@fe378000 {
