@@ -67,9 +67,10 @@ case "$board_name" in
         lan_ifnames=""
         echo "Using $board_name mapping: single NIC $wan_ifname" >>"$LOGFILE"
         ;;
-    "rockchip,rk3588-evb1-lp4-v10")
+    "rockchip,rk3588-minipc-v11"|"rockchip,rk3588-evb1-lp4-v10")
         # RK3588 MINI PC V11: eth0 为板载 GMAC (fe1b0000, RTL8211F) 作 LAN；
         # eth1 为 PCIe RTL8111 网卡 (r8169) 作 WAN。仅 eth0 存在时 count=1 走 DHCP 模式
+        # (新设备树 compatible 为 rockchip,rk3588-minipc-v11；旧设备树为 rockchip,rk3588-evb1-lp4-v10)
         wan_ifname="eth1"
         lan_ifnames="eth0"
         echo "Using $board_name mapping: WAN=$wan_ifname LAN=$lan_ifnames" >>"$LOGFILE"
@@ -103,7 +104,7 @@ elif [ "$count" -gt 1 ]; then
     uci set network.wan6.device="$wan_ifname"
     uci set network.wan6.proto='dhcpv6'
 
-    if [ "$board_name" = "rockchip,rk3588-evb1-lp4-v10" ]; then
+    if [ "$board_name" = "rockchip,rk3588-minipc-v11" ] || [ "$board_name" = "rockchip,rk3588-evb1-lp4-v10" ]; then
         # RK3588 MINI PC V11 只有单个 LAN 口 eth0，直接绑定到 lan 接口，无需网桥
         uci set network.lan.device="$lan_ifnames"
         echo "Set LAN device directly: $lan_ifnames" >>$LOGFILE

@@ -163,9 +163,11 @@ jobs:
         run: |
           assets="$RUNNER_TEMP/minipc-v11-assets"
           mkdir -p "$assets"
-          # 将厂商 BSP DTB 转换为主线内核可用的 DTB:
-          #   CRU 时钟/复位编号映射、rk806 稳压器节点改名、PCIe 资源修正、
-          #   WiFi 上电 GPIO hog、调试串口启用等
+          # 将仓库内置的 rk3588-minipc-v11.dtb (由 ImmortalWrt rk3588-rock-5b.dtb
+          # 结合本板硬件接线适配而来) 转换为主线内核可用的 DTB:
+          #   CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、
+          #   WiFi 上电 GPIO hog 修正、调试串口启用、USB2 host 补 ACLK_USB、
+          #   USB3 时钟下移、PD_USB 补 ACLK_USB、OTP 时钟复位规范化、CPU OPP 表移除
           python3 rk3588-minipc-v11/fix_dtb.py \
             rk3588-minipc-v11/rk3588-minipc-v11.dtb \
             "$assets/rk3588-minipc-v11.dtb"
@@ -198,7 +200,7 @@ jobs:
           cat > "${{ github.workspace }}/router-info.md" <<EOF
           ## 📡 rk3588-minipc-v11 (RK3588 MINI PC V11) 固件信息
 
-          - ✳️ **设备型号**: RK3588 MINI PC V11 (RK3588, 厂商 DTS: rockchip,rk3588-evb1-lp4-v10)
+          - ✳️ **设备型号**: RK3588 MINI PC V11 (RK3588, compatible: rockchip,rk3588-minipc-v11)
           - 🧩 **ImmortalWrt 版本**: ${{ inputs.luci_version }}
           - 📦 **底包机型**: ${{ inputs.base_profile }} (RK3588 ImageBuilder, 保留其 generic-rk3588 U-Boot)
           - 🏠 **后台地址**: ${{ inputs.custom_router_ip }}
@@ -209,7 +211,7 @@ jobs:
           - 💾 **存储**: eMMC (fe2e0000) 启动；SATA (fe230000) / NVMe / USB 存储均已内建模块支持
           - 🥾 **引导文件**: 底包自带 generic-rk3588 U-Boot (idbloader @0x8000 + u-boot.itb @0x800000)
           - 🌳 **设备树**: 由 rk3588-minipc-v11/rk3588-minipc-v11.dtb 经 fix_dtb.py 转换
-            (CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、WiFi 上电 hog、ttyS2 调试串口启用)
+            (CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、WiFi 上电 hog、ttyS2 调试串口启用、USB ACLK_USB 补齐、OTP 规范化、CPU OPP 移除)
           EOF
 
           if [ "${{ inputs.include_docker }}" == "yes" ]; then

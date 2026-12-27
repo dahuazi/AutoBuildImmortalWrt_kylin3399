@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Convert the vendor rk3588-minipc-v11 DTB into a mainline-compatible DTB.
 
-The vendor BSP device tree (rk3588-minipc-v11.dts, first compatible
-"rockchip,rk3588-evb1-lp4-v10") cannot be used unchanged with the mainline /
-ImmortalWrt RK3588 kernel. This script rewrites only what the mainline kernel
-actually requires:
+The vendor BSP device tree (first compatible "rockchip,rk3588-evb1-lp4-v10";
+the current repository asset is the newer rock-5b derived variant with
+compatible "rockchip,rk3588-minipc-v11" and some extra clocks / clock-gate-link
+nodes) cannot be used unchanged with the mainline / ImmortalWrt RK3588 kernel.
+This script rewrites only what the mainline kernel actually requires:
+
+  (The newer asset is handled too: already-mainline clock IDs without a vendor
+  counterpart are kept, PCIe config space may come from a "config" reg entry
+  instead of a 0x800 ranges entry, USB2 hosts may use a clock-gate-link
+  provider for ACLK_USB, OTP has 3 clocks, and the wifi hog may already exist
+  with a broken gpios specifier that gets repaired.)
 
   1. CRU clock/reset IDs. The vendor CRU driver numbers its clocks/resets
      differently from the mainline rk3588-cru driver, so every clock/reset
@@ -81,7 +88,14 @@ WIFI_POWER_GPIO = (3, 9)  # GPIO3_B1, WIFI,poweren_gpio in the vendor DTB
 # shuts the USB2 AXI clock off.
 MAINLINE_ACLK_USB = 704
 
-VALID_CLK_IDS = frozenset(CLK_MAP.values()) | frozenset((MAINLINE_ACLK_USB,))
+# Clock IDs already numbered in the target mainline numbering that have no
+# vendor counterpart in rk3588_cru_map.py (added by the rock-5b derived DTB):
+#   vop@fdd90000  aclk_vop_div2_src          = 0x27e (638, mainline vop clock)
+#   dfi@fe060000  pclk_ddr_mon_ch0..ch3      = 0x2d2..0x2d5 (722..725)
+# Keep them untouched instead of failing the lookup.
+EXTRA_MAINLINE_CLK_IDS = frozenset((0x27E, 0x2D2, 0x2D3, 0x2D4, 0x2D5))
+
+VALID_CLK_IDS = frozenset(CLK_MAP.values()) | frozenset((MAINLINE_ACLK_USB,)) | EXTRA_MAINLINE_CLK_IDS
 VALID_RST_IDS = frozenset(RST_MAP.values())
 
 # String / string-list properties that must end with a NUL byte.
@@ -373,9 +387,12 @@ class Converter:
                 vid = args[0]
                 mid = id_map.get(vid)
                 if mid is None:
+                    if kind == "clock" and vid in EXTRA_MAINLINE_CLK_IDS:
+                        # already in mainline numbering, no vendor equivalent
+                        pass
                     # Only tolerated on disabled nodes (e.g. SRST_A_HDMIRX_BIU on
                     # the disabled hdmirx node, added to mainline only in 6.12).
-                    if not node_is_available(node):
+                    elif not node_is_available(node):
                         print("WARN: %s/%s: unmapped %s id 0x%x on disabled node, kept"
                               % (node.path(), prop_name, kind, vid))
                         self.stats["unmapped_skipped"] += 1
@@ -438,14 +455,25 @@ class Converter:
                 raise SystemExit("%s: unexpected reg layout" % n.path())
             reg = list(struct.unpack(">%dI" % (len(reg_raw) // 4), reg_raw))
             entries = [reg[i:i + 4] for i in range(0, len(reg), 4)]  # addr(2) size(2)
+            names = self.split_strings(n.get("reg-names"))
             apb = None
             dbi = None
-            for e in entries:
-                addr = (e[0] << 32) | e[1]
-                if addr == node_addr:
-                    apb = e
-                else:
-                    dbi = e
+            cfg_reg = None
+            if names and len(names) == len(entries):
+                by_name = dict(zip(names, entries))
+                apb = by_name.get("pcie-apb")
+                dbi = by_name.get("pcie-dbi")
+                cfg_reg = by_name.get("config")
+            if apb is None or dbi is None:
+                # fallback: no (or non-standard) reg-names -> identify apb by address
+                apb = None
+                dbi = None
+                for e in entries:
+                    addr = (e[0] << 32) | e[1]
+                    if addr == node_addr:
+                        apb = e
+                    elif dbi is None:
+                        dbi = e
             if apb is None or dbi is None:
                 raise SystemExit("%s: cannot identify apb/dbi reg entries" % n.path())
 
@@ -472,6 +500,10 @@ class Converter:
                     pref_range = [0x03000000, 0, 0x40000000, e[3], e[4], e[5], e[6]]
                 else:
                     raise SystemExit("%s: unexpected ranges flags 0x%x" % (n.path(), flags))
+            if cfg is None and cfg_reg is not None:
+                # newer DTB: config space is a third "config" reg entry instead
+                # of a 0x800 entry inside ranges
+                cfg = list(cfg_reg)
             if cfg is None or io_range is None or mem_range is None:
                 raise SystemExit("%s: missing config/io/mem ranges" % n.path())
 
@@ -494,14 +526,22 @@ class Converter:
                 break
         if gpio_node is None:
             raise SystemExit("GPIO3 bank node (gpio@fec40000) not found")
-        if gpio_node.child("wifi-power-hog") is not None:
-            return
         gpio_ph_raw = gpio_node.get("phandle") or gpio_node.get("linux,phandle")
         if gpio_ph_raw is None:
             raise SystemExit("GPIO3 bank node has no phandle")
         cells = gpio_node.get("#gpio-cells")
         if cells is None or u32(cells) != 2:
             raise SystemExit("GPIO3 bank node has unexpected #gpio-cells")
+        existing = gpio_node.child("wifi-power-hog")
+        if existing is not None:
+            # newer DTB already ships a hog, but its gpios lacks the controller
+            # phandle (<pin flags> instead of <&gpio3 pin flags>) -> repair it
+            raw = existing.get("gpios") or b""
+            if len(raw) == 8:
+                _, flags = struct.unpack(">II", raw)
+                existing.set("gpios", struct.pack(">III", u32(gpio_ph_raw), pin, flags & 1))
+                print("WiFi power hog repaired: gpios = <&gpio3 %d %d>" % (pin, flags & 1))
+            return
         hog = Node("wifi-power-hog", parent=gpio_node)
         hog.set("gpio-hog", b"")
         # gpios = <&gpio3 pin GPIO_ACTIVE_HIGH>: the controller phandle is
@@ -544,12 +584,25 @@ class Converter:
             specs = self.parse_specifiers(n.get("clocks"), self.clock_providers)
             cru = [s for s in specs if s[0] == self.cru_phandle]
             other = [s for s in specs if s[0] != self.cru_phandle]
-            if len(other) != 1 or len(cru) not in (2, 3):
+            if len(other) not in (1, 2) or len(cru) not in (2, 3):
                 raise SystemExit("%s: unexpected USB2 host clocks layout" % n.path())
+            # newer DTB already carries ACLK_USB as a clock-gate-link provider
+            # (compatible "rockchip,rk3588-clock-gate-link") instead of the CRU
+            gate = [s for s in other
+                    if s[0] in self.phandles
+                    and "rockchip,rk3588-clock-gate-link"
+                    in prop_str(self.phandles[s[0]], "compatible")]
+            utmi = [s for s in other if s not in gate]
+            if len(utmi) != 1:
+                raise SystemExit("%s: unexpected USB2 host utmi clocks" % n.path())
             if any(s[1][0] == MAINLINE_ACLK_USB for s in cru):
-                continue
-            base = cru[:2]  # HCLK_HOSTx, HCLK_HOST_ARBx
-            new_specs = base + [(self.cru_phandle, [MAINLINE_ACLK_USB])] + other
+                aclk = [s for s in cru if s[1][0] == MAINLINE_ACLK_USB]
+            elif gate:
+                aclk = gate[:1]
+            else:
+                aclk = [(self.cru_phandle, [MAINLINE_ACLK_USB])]
+            base = [s for s in cru if s[1][0] != MAINLINE_ACLK_USB][:2]
+            new_specs = base + aclk + utmi
             n.set("clocks", self.pack_specifiers(new_specs))
             n.set("clock-names",
                   self.pack_strings(["usbhost", "arbiter", "aclk_usb", "utmi"]))
@@ -616,11 +669,16 @@ class Converter:
         ids = [args[0] for ph, args in specs if ph == self.cru_phandle]
         if MAINLINE_ACLK_USB in ids:
             return
-        if 396 not in ids:  # ACLK_USB_ROOT; mainline inserts ACLK_USB after it
-            raise SystemExit("%s: ACLK_USB_ROOT missing from PD clocks" % target.path())
-        idx = next(i for i, (ph, args) in enumerate(specs)
-                   if ph == self.cru_phandle and args[0] == 396)
-        specs.insert(idx + 1, (self.cru_phandle, [MAINLINE_ACLK_USB]))
+        if 396 in ids:  # ACLK_USB_ROOT; mainline inserts ACLK_USB right after it
+            idx = next(i for i, (ph, args) in enumerate(specs)
+                       if ph == self.cru_phandle and args[0] == 396)
+            specs.insert(idx + 1, (self.cru_phandle, [MAINLINE_ACLK_USB]))
+        else:
+            # newer DTB (clock-gate-link based): the PD clock list no longer
+            # starts from ACLK_USB_ROOT; append the mainline-only ACLK_USB gate
+            # so the power domain still claims it.
+            specs.append((self.cru_phandle, [MAINLINE_ACLK_USB]))
+            print("PD_USB clocks: no ACLK_USB_ROOT in %s, appending ACLK_USB" % ids)
         target.set("clocks", self.pack_specifiers(specs))
         self.stats["pd_clocks_added"] += 1
         print("PD_USB clocks: added ACLK_USB -> %s (%s)"
@@ -633,11 +691,14 @@ class Converter:
                 continue
             specs = self.parse_specifiers(n.get("clocks"), self.clock_providers)
             names = self.split_strings(n.get("clock-names"))
-            if len(specs) != 4 or len(names) != 4:
+            if len(specs) != len(names) or len(specs) not in (3, 4):
                 raise SystemExit("%s: unexpected OTP clocks layout" % n.path())
             by_name = dict(zip(names, specs))
-            clk_order = (("otp", "otpc"), ("apb_pclk", "apb"),
-                         ("phy", "phy"), ("arb", "arb"))
+            # 4 clocks on older vendor DTB, 3 (no "arb") on the rock-5b derived DTB
+            clk_order = [("otp", "otpc"), ("apb_pclk", "apb")]
+            if "arb" in by_name:
+                clk_order.append(("arb", "arb"))
+            clk_order.append(("phy", "phy"))
             clks = []
             for new, old in clk_order:
                 if old not in by_name:
@@ -746,14 +807,19 @@ def verify_output(blob, orig_root):
         if n.name in Converter.USB2_HOST_NODES:
             raw = n.get("clocks")
             arr = struct.unpack(">%dI" % (len(raw) // 4), raw)
-            if MAINLINE_ACLK_USB not in arr:
+            gate_ref = any(cv.phandles.get(ph) is not None
+                           and "rockchip,rk3588-clock-gate-link"
+                           in prop_str(cv.phandles[ph], "compatible")
+                           for ph in arr)
+            if MAINLINE_ACLK_USB not in arr and not gate_ref:
                 raise SystemExit("verify failed: %s missing ACLK_USB" % n.path())
         compats = prop_str(n, "compatible")
         if "snps,dwc3" in compats and n.get("clocks") is None:
             raise SystemExit("verify failed: %s has no clocks" % n.path())
         if "rockchip,rk3588-otp" in compats:
             names = [x for x in n.get("clock-names").split(b"\0") if x]
-            if names != [b"otp", b"apb_pclk", b"phy", b"arb"]:
+            if names != [b"otp", b"apb_pclk", b"phy", b"arb"] \
+                    and names != [b"otp", b"apb_pclk", b"phy"]:
                 raise SystemExit("verify failed: %s OTP clock-names %r"
                                  % (n.path(), names))
         if n.name == "wifi-power-hog" and len(n.get("gpios") or b"") != 12:
@@ -773,8 +839,8 @@ def verify_output(blob, orig_root):
     if MAINLINE_ACLK_USB not in pdraw:
         raise SystemExit("verify failed: power-domain@31 missing ACLK_USB")
     orig_nodes = list(iter_nodes(orig_root))
-    # wifi hog adds exactly one node
-    if len(nodes) != len(orig_nodes) + 1:
+    # wifi hog is either appended (+1 node) or an existing one repaired in place
+    if len(nodes) not in (len(orig_nodes), len(orig_nodes) + 1):
         raise SystemExit("verify failed: unexpected node count %d vs %d" % (len(nodes), len(orig_nodes)))
     return len(nodes)
 
