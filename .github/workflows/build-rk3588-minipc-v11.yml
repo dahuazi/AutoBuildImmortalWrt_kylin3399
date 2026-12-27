@@ -181,7 +181,7 @@ jobs:
             # (rkweb,iwrt-dtb-rev = "20261227-mainline618"，与 rkweb U-Boot 内嵌版本一致)
             cp -f rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dtb \
               "$assets/rk3588-minipc-v11.dtb"
-            sha256sum rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dts \
+            sha256sum rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt.dts \
               rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dtb \
               "$assets/rk3588-minipc-v11.dtb"
           else

@@ -227,7 +227,7 @@ jobs:
         if: ${{ inputs.openwrt_board == 'rk3588-minipc-v11' }}
         run: |
           set -e
-          sha256sum rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dts \
+          sha256sum rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt.dts \
             rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dtb \
             rk3588-minipc-v11/minipc-v11-idbloader.img \
             rk3588-minipc-v11/minipc-v11-uboot.img
