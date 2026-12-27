@@ -28,7 +28,7 @@ on:
           - 6.6.y
           - 6.12.y
       openwrt_board:
-        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / rk3588-minipc-v11=RK3588 MINI PC V11 独立构建)"
+        description: "选择型号 (bdkj-bd-one=rk3568-bendian-one / dg-nas-lite=rk3568-dg-nas-lite / h88k=HINLINK H88K / h88k-v3=HINLINK H88K V3 / rk3588-minipc-v11=RK3588 MINI PC V11 独立构建)"
         required: false
         default: "bdkj-bd-one"
         type: choice
@@ -39,6 +39,8 @@ on:
           - dg-nas-lite
           - dc-a588
           - dg-tn3568
+          - h88k
+          - h88k-v3
           - king3399
           - kylin3399
           - rk3588-minipc-v11
