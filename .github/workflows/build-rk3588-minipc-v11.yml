@@ -175,15 +175,26 @@ jobs:
         run: |
           assets="$RUNNER_TEMP/minipc-v11-assets"
           mkdir -p "$assets"
-          # 将仓库内置的 rk3588-minipc-v11.dtb (由 ImmortalWrt rk3588-rock-5b.dtb
-          # 结合本板硬件接线适配而来) 转换为主线内核可用的 DTB:
-          #   CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、
-          #   WiFi 上电 GPIO hog 修正、调试串口启用、USB2 host 补 ACLK_USB、
-          #   USB3 时钟下移、PD_USB 补 ACLK_USB、OTP 时钟复位规范化、CPU OPP 表移除
-          python3 rk3588-minipc-v11/fix_dtb.py \
-            rk3588-minipc-v11/rk3588-minipc-v11.dtb \
-            "$assets/rk3588-minipc-v11.dtb"
-          sha256sum rk3588-minipc-v11/rk3588-minipc-v11.dtb "$assets/rk3588-minipc-v11.dtb"
+          version="${{ inputs.luci_version }}"
+          if [ "$version" = "snapshot" ]; then
+            # snapshot 为 6.18 主线内核，直接使用已适配 6.18 的主线风格 DTB
+            # (rkweb,iwrt-dtb-rev = "20261227-mainline618"，与 rkweb U-Boot 内嵌版本一致)
+            cp -f rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dtb \
+              "$assets/rk3588-minipc-v11.dtb"
+            sha256sum rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dts \
+              rk3588-minipc-v11/rk3588-minipc-v11-immortalwrt-618.dtb \
+              "$assets/rk3588-minipc-v11.dtb"
+          else
+            # 将仓库内置的 rk3588-minipc-v11.dtb (由 ImmortalWrt rk3588-rock-5b.dtb
+            # 结合本板硬件接线适配而来) 转换为主线内核可用的 DTB:
+            #   CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、
+            #   WiFi 上电 GPIO hog 修正、调试串口启用、USB2 host 补 ACLK_USB、
+            #   USB3 时钟下移、PD_USB 补 ACLK_USB、OTP 时钟复位规范化、CPU OPP 表移除
+            python3 rk3588-minipc-v11/fix_dtb.py \
+              rk3588-minipc-v11/rk3588-minipc-v11.dtb \
+              "$assets/rk3588-minipc-v11.dtb"
+            sha256sum rk3588-minipc-v11/rk3588-minipc-v11.dtb "$assets/rk3588-minipc-v11.dtb"
+          fi
           sha256sum rk3588-minipc-v11/minipc-v11-idbloader.img rk3588-minipc-v11/minipc-v11-uboot.img
           echo "ASSETS_DIR=$assets" >> "$GITHUB_ENV"
 
@@ -231,9 +242,9 @@ jobs:
             - ⚠️ 若 eMMC 之前刷过 rkweb-16m / fnos 等 GPT 布局镜像，末尾会残留旧 GPT 备份；rkweb U-Boot 开机执行 "Repair the Primary gpt table" 后会用旧 GPT 覆盖 MBR，导致找不到 /kernel.img。首次切换请先用 RKDevTool 擦除Flash（或 rkdeveloptool ef）整盘擦除，再刷本镜像
             - 正常启动的 TTL 特征：SPL 与 U-Boot 均为 Dec 27 2026 09:14:29，且不再出现 Repair the Primary gpt table OK!；此后可正常升级 MBR 布局固件
             - 切勿在刷完后再单独刷 minipc-v11-rkweb-16m*.img（会把分区表改回工厂 GPT 布局）
-          - 🌳 **设备树**: 由 rk3588-minipc-v11/rk3588-minipc-v11.dtb 经 fix_dtb.py 转换后打入 kernel.img FIT
+          - 🌳 **设备树**: ${{ inputs.luci_version == 'snapshot' && '直接使用 mainline 6.18 适配版 rk3588-minipc-v11-immortalwrt-618.dtb (rkweb,iwrt-dtb-rev = "20261227-mainline618")' || '由 rk3588-minipc-v11/rk3588-minipc-v11.dtb 经 fix_dtb.py 转换后打入 kernel.img FIT' }}
             (CRU 时钟/复位按名映射、rk806 稳压器节点改名、PCIe reg/ranges 重写、WiFi 上电 hog、ttyS2 调试串口启用、USB ACLK_USB 补齐、OTP 规范化、CPU OPP 移除；
-            保留 `rkweb,iwrt-dtb-rev = "20261227-wifi"`，供 rkweb U-Boot 做 IWRT DTB 适配)
+            其 DTB 适配由 rkweb U-Boot 内嵌的 mainline618/mainline66/fnos/minipc DTB 兜底)
           EOF
 
           if [ "${{ inputs.include_docker }}" == "yes" ]; then

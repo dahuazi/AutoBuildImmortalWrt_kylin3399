@@ -1,13 +1,11 @@
-#!/usr/bin/env python3
-"""Turn an ophub rock5b box image into an rk3588-minipc-v11 box image.
+"""Turn an ophub h88k box image into an rk3588-minipc-v11 box image.
 
-The rk3588-minipc-v11 firmware reuses the ophub box flow (same as h88k), but
-with a Linux 6.12 kernel -- the rk3588-minipc-v11 DTB does not work properly
-with 6.18:
+The rk3588-minipc-v11 firmware reuses the ophub h88k box flow (flippy 6.18
+kernel, GPT layout), but needs its own DTB and U-Boot:
 
     ImageBuilder (armsr-armv8 generic rootfs)
       -> ophub/amlogic-s9xxx-openwrt packaging
-         (board rock5b -> kernel_rk3588 flippy 6.12.81, btrfs rootfs)
+         (board h88k -> flippy 6.18 kernel, btrfs rootfs)
       -> GPT layout:
            raw  : idbloader @0x8000 + U-Boot FIT @0x800000
            p0   : ext4 boot partition @16MiB (boot.scr / armbianEnv.txt /
@@ -16,15 +14,19 @@ with 6.18:
 
 Only two things are board specific and get replaced here:
 
-  1. DTB     - install the rk3588-minipc-v11 DTB in the ext4 boot partition
-               as /dtb/rockchip/rk3588-minipc-v11.dtb and point
-               armbianEnv.txt's fdtfile= at it.  Use the original vendor DTB
-               as-is: kernel_rk3588 6.12 is a vendor-CRU kernel (the DTB from
-               its own dtb package uses the same vendor clock IDs), so the
-               mainline conversion of fix_dtb.py must NOT be applied here.
+  1. DTB     - install the mainline 6.18 compatible rk3588-minipc-v11 DTB
+               (rk3588-minipc-v11-immortalwrt-618.dtb, with
+               rkweb,iwrt-dtb-rev = "20261227-mainline618") in the ext4 boot
+               partition as /dtb/rockchip/rk3588-minipc-v11.dtb and point
+               armbianEnv.txt's fdtfile= at it.  It is already mainline 6.18
+               style, so it is used as-is -- do NOT run fix_dtb.py on it
+               (fix_dtb.py is only for converting the old vendor DTB for the
+               ImageBuilder 6.6/6.12 flow).
   2. U-Boot  - replace the base board's idbloader / U-Boot FIT in the raw
                boot area with the board's rkweb U-Boot (minipc-v11-idbloader.img
-               and minipc-v11-uboot.img).
+               and minipc-v11-uboot.img).  The rkweb U-Boot also embeds the
+               6.18/6.6/fnos DTBs and does its own DTB swap when it sees the
+               h88k / rock-5b DTB.
 
 The GPT, kernel, modules and rootfs stay untouched.  Runs on Linux: the ext4
 boot partition is loop-mounted (via sudo when not root) so armbianEnv.txt can
@@ -131,7 +133,7 @@ def rewrite_fdtfile(text):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--image-gz", required=True, help="input ophub box .img.gz (replaced in place unless --out)")
-    ap.add_argument("--dtb", required=True, help="rk3588-minipc-v11.dtb (vendor DTB, used as-is)")
+    ap.add_argument("--dtb", required=True, help="rk3588-minipc-v11-immortalwrt-618.dtb (mainline 6.18 DTB, used as-is)")
     ap.add_argument("--idbloader", required=True, help="minipc-v11-idbloader.img")
     ap.add_argument("--uboot", required=True, help="minipc-v11-uboot.img (rkweb U-Boot FIT)")
     ap.add_argument("--out", default=None, help="write patched .img.gz here (default: overwrite --image-gz)")
