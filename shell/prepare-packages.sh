@@ -48,13 +48,18 @@ normalize_ipk() {
     _ipk="$1"
     [ -f "$_ipk" ] || return 0
 
+    _need_fix=0
     _list=$(tar -tzf "$_ipk" 2>/dev/null) || return 0
-    if printf '%s\n' "$_list" | grep -qx './control\.tar\.gz' && \
-       printf '%s\n' "$_list" | grep -qx './data\.tar\.gz' && \
-       printf '%s\n' "$_list" | grep -qx './debian-binary' && \
-       ! printf '%s\n' "$_list" | grep -qE '^(\./)?\._'; then
-        return 0
+    if ! printf '%s\n' "$_list" | grep -qx './control\.tar\.gz' || \
+       ! printf '%s\n' "$_list" | grep -qx './data\.tar\.gz' || \
+       ! printf '%s\n' "$_list" | grep -qx './debian-binary' || \
+       printf '%s\n' "$_list" | grep -qE '^(\./)?\._'; then
+        _need_fix=1
+    elif tar -xzOf "$_ipk" ./control.tar.gz 2>/dev/null | gzip -dc 2>/dev/null | grep -qaE 'LIBARCHIVE\.xattr|PaxHeaders'; then
+        # 外层结构标准，但内层 control.tar.gz 带 macOS PAX 扩展头（opkg 报 Unknown typeflag: 0x78）
+        _need_fix=1
     fi
+    [ "$_need_fix" = "1" ] || return 0
 
     echo "🔧 检测到非标准 ipk，尝试重新打包: $(basename "$_ipk")"
     _work=$(mktemp -d) || return 0
@@ -64,6 +69,20 @@ normalize_ipk() {
 
     _ok=0
     if [ -f "$_work/control.tar.gz" ] && [ -f "$_work/data.tar.gz" ]; then
+        # 清洗 control.tar.gz / data.tar.gz：用 GNU tar 重新打包去掉 PAX 扩展头与 ._* 文件。
+        # 若某一步失败则保留原内层 tar，仅重排外层。
+        for _arc in control.tar.gz data.tar.gz; do
+            _dir=$(mktemp -d) || continue
+            tar -xzf "$_work/$_arc" -C "$_dir" 2>/dev/null || true
+            if [ -n "$(ls -A "$_dir" 2>/dev/null)" ]; then
+                find "$_dir" -type f -name '._*' -delete 2>/dev/null || true
+                if ( cd "$_dir" && tar --format=gnu -czf "$_work/$_arc.new" . ) 2>/dev/null; then
+                    mv -f "$_work/$_arc.new" "$_work/$_arc"
+                fi
+            fi
+            rm -rf "$_dir"
+        done
+
         [ -s "$_work/debian-binary" ] || printf '2.0\n' > "$_work/debian-binary"
         _pkgname=$(tar -xzOf "$_work/control.tar.gz" ./control 2>/dev/null | sed -n 's/^Package: *//p' | head -n1)
         if [ -n "$_pkgname" ] && ( cd "$_work" && tar -czf ipk.new ./debian-binary ./control.tar.gz ./data.tar.gz ) 2>/dev/null; then
