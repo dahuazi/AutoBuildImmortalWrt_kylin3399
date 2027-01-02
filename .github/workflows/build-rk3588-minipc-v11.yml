@@ -151,12 +151,18 @@ jobs:
           echo "底包机型: $profile -> 目标设备: rk3588-minipc-v11"
           # RK3588 MINI PC V11 硬件所需内核模块/固件:
           #   RTL8111 (PCIe, r8169) / AP6275P (PCIe, BCM43752 brcmfmac) /
-          #   SATA (dwc-ahci) / NVMe / USB 存储 / 常用文件系统
-          device_packages="kmod-ata-ahci-dwc kmod-usb-storage kmod-r8169 kmod-brcmfmac brcmfmac-firmware-43752-pcie brcmfmac-nvram-43752-pcie kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3"
+          #   SATA (dwc-ahci 板载 + ata-ahci PCIe 转接卡) / NVMe / USB 存储 / 常用文件系统
+          device_packages="kmod-ata-ahci-dwc kmod-ata-ahci kmod-usb-storage kmod-r8169 kmod-brcmfmac brcmfmac-firmware-43752-pcie brcmfmac-nvram-43752-pcie kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3"
+          # 板级开机修复 overlay (ahci 自动加载 + PCIe rescan 重试), 由 prepare-rootfs-overlay.sh 生成
+          sh rk3588-minipc-v11/prepare-rootfs-overlay.sh "${{ github.workspace }}/overlay-rk3588-minipc-v11"
+          overlay="${{ github.workspace }}/overlay-rk3588-minipc-v11"
           docker run --rm -i \
               --user root \
               -v "${{ github.workspace }}/bin:/home/build/immortalwrt/bin" \
               -v "${{ github.workspace }}/files:/home/build/immortalwrt/files" \
+              -v "$overlay/etc/modules.d:/home/build/immortalwrt/files/etc/modules.d:ro" \
+              -v "$overlay/etc/init.d:/home/build/immortalwrt/files/etc/init.d:ro" \
+              -v "$overlay/etc/rc.d:/home/build/immortalwrt/files/etc/rc.d:ro" \
               -v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config" \
               -v "${{ github.workspace }}/arch/arch.conf:/home/build/immortalwrt/files/etc/opkg/arch.conf" \
               -v "${{ github.workspace }}/${{ env.CONFIG_FILE }}:/home/build/immortalwrt/.config" \

@@ -153,6 +153,15 @@ jobs:
           extra_mounts=()
           if [ "${{ inputs.openwrt_board }}" = "rk3588-minipc-v11" ]; then
             extra_mounts+=(-v "${{ github.workspace }}/custom:/home/build/immortalwrt/files/etc/config")
+            # 板级开机修复 (直接固化进 rootfs, 重刷系统后依然生效):
+            #   /etc/modules.d/45-ata-ahci : 开机自动加载 ahci 驱动 (PCIe SATA 转接卡 ASM1062)
+            #   /etc/init.d/pcie-rescan    : 开机后重试 PCIe rescan, 解决 rk3588 dw-pcie 链路训练偶发超时
+            #   /etc/rc.d/S99pcie-rescan   : 开机启动链接 (由脚本在构建机生成)
+            sh rk3588-minipc-v11/prepare-rootfs-overlay.sh "${{ github.workspace }}/overlay-rk3588-minipc-v11"
+            overlay="${{ github.workspace }}/overlay-rk3588-minipc-v11"
+            extra_mounts+=(-v "$overlay/etc/modules.d:/home/build/immortalwrt/files/etc/modules.d:ro")
+            extra_mounts+=(-v "$overlay/etc/init.d:/home/build/immortalwrt/files/etc/init.d:ro")
+            extra_mounts+=(-v "$overlay/etc/rc.d:/home/build/immortalwrt/files/etc/rc.d:ro")
           fi
           
           for profile in "${profile_array[@]}"; do
@@ -191,6 +200,17 @@ jobs:
           if [ ! -f "$ROOTFS_FILE" ]; then
             echo "❌ 找不到 rootfs.tar.gz 文件"
             exit 1
+          fi
+          # rk3588-minipc-v11: 校验板级开机修复已注入 rootfs
+          if [ "${{ inputs.openwrt_board }}" = "rk3588-minipc-v11" ]; then
+            for f in etc/modules.d/45-ata-ahci etc/init.d/pcie-rescan etc/rc.d/S99pcie-rescan; do
+              if ! tar -tzf "$ROOTFS_FILE" | grep -Eq "(^\./|^)$f$"; then
+                echo "❌ rootfs 缺少板级修复文件: /$f"
+                exit 1
+              fi
+            done
+            echo "✅ 已确认 rootfs 内含 ahci 自动加载与 pcie-rescan 开机脚本"
+            tar -tvzf "$ROOTFS_FILE" | grep -E 'etc/(modules\.d/45-ata-ahci|init\.d/pcie-rescan|rc\.d/S99pcie-rescan)'
           fi
           echo "file=$ROOTFS_FILE" >> $GITHUB_OUTPUT
 

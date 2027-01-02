@@ -1,0 +1,66 @@
+#!/bin/sh /etc/rc.common
+# rk3588-minipc-v11 开机修复: PCIe SATA 转接卡(ASMedia ASM1062)驱动绑定
+#
+# 背景:
+#   1. OpenWrt/ImmortalWrt 的 kmodloader 只加载 /etc/modules.d 中列出的模块，
+#      不会按 PCI 设备 ID 自动 modprobe；因此 /etc/modules.d/45-ata-ahci 与
+#      本脚本里的 modprobe ahci 兜底共同保证 PCIe SATA 转接卡能绑定 ahci 驱动。
+#   2. rk3588 dw-pcie 控制器开机时链路训练偶发超时，日志出现
+#      "rockchip-dw-pcie a40c00000.pcie: Device found, but not active"，
+#      PCIe 链路停留在 Polling 状态，内核之后不会自动重新训练，
+#      需要写 /sys/bus/pci/rescan 才能重新训练并枚举出转接卡。
+#   本脚本开机后最多重试 10 次(每次间隔 3 秒)，直到检测到已有 SATA 控制器
+#   绑定驱动，之后 /dev/sda 等块设备与依赖它的挂载即可正常出现。
+
+START=99
+STOP=10
+
+MAX_RETRY=10
+INTERVAL=3
+LOG_TAG="pcie-rescan"
+
+log() {
+	logger -t "$LOG_TAG" "$*"
+}
+
+# PCI class 0x010601 = SATA AHCI 控制器; 只要发现其已绑定驱动即认为链路就绪
+sata_bound() {
+	for dev in /sys/bus/pci/devices/*; do
+		[ -r "$dev/class" ] || continue
+		[ "$(cat "$dev/class" 2>/dev/null)" = "0x010601" ] || continue
+		[ -e "$dev/driver" ] && return 0
+	done
+	return 1
+}
+
+rescan_loop() {
+	local i=0
+	while [ "$i" -lt "$MAX_RETRY" ]; do
+		if sata_bound; then
+			log "SATA 控制器已绑定驱动 (重试 $i 次后完成)"
+			return 0
+		fi
+		# 兜底: 若 kmodloader 未加载 ahci 则手动加载
+		command -v modprobe >/dev/null 2>&1 && modprobe ahci 2>/dev/null
+		if [ -w /sys/bus/pci/rescan ]; then
+			echo 1 > /sys/bus/pci/rescan 2>/dev/null
+		fi
+		i=$((i + 1))
+		sleep "$INTERVAL"
+	done
+	if sata_bound; then
+		log "SATA 控制器在第 $MAX_RETRY 次 rescan 后绑定驱动"
+		return 0
+	fi
+	log "重试 $MAX_RETRY 次后仍未检测到已绑定的 SATA 控制器"
+	return 1
+}
+
+start() {
+	[ -d /sys/bus/pci/devices ] || return 0
+	# 开机时 PCIe 链路若已正常建立则无需重试
+	sata_bound && return 0
+	log "未检测到已绑定的 SATA 控制器，开始重试 PCIe rescan (最多 ${MAX_RETRY} 次, 间隔 ${INTERVAL}s)"
+	# 后台执行, 不阻塞开机流程 (rcS 会等待前台进程退出)
+	rescan_loop </dev/null >/dev/null 2>&1 &
+}
