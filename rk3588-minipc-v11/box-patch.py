@@ -16,7 +16,7 @@ Only two things are board specific and get replaced here:
 
   1. DTB     - install the mainline 6.18 compatible rk3588-minipc-v11 DTB
                (rk3588-minipc-v11-immortalwrt-618.dtb, with
-               rkweb,iwrt-dtb-rev = "20261227-mainline618-4") in the ext4 boot
+               rkweb,iwrt-dtb-rev = "20270102-mainline618-5") in the ext4 boot
                partition as /dtb/rockchip/rk3588-minipc-v11.dtb and point
                armbianEnv.txt's fdtfile= at it.  It is already mainline 6.18
                style, so it is used as-is -- do NOT run fix_dtb.py on it

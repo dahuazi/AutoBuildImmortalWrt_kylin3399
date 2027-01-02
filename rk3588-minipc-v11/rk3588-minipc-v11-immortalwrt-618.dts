@@ -6,7 +6,7 @@
 	#address-cells = <0x02>;
 	#size-cells = <0x02>;
 	model = "Rockchip RK3588 MINI PC V11 Board";
-	rkweb,iwrt-dtb-rev = "20261227-mainline618-4";
+	rkweb,iwrt-dtb-rev = "20270102-mainline618-5";
 
 	aliases {
 		gpio0 = "/pinctrl/gpio@fd8a0000";
@@ -595,7 +595,7 @@
 		snps,dis-del-phy-power-chg-quirk;
 		snps,dis-tx-ipgap-linecheck-quirk;
 		snps,dis_rxdet_inp3_quirk;
-		status = "okay";
+		status = "disabled";
 	};
 
 	iommu@fc900000 {
@@ -2238,7 +2238,8 @@
 		reset-names = "pwr\0pipe";
 		#address-cells = <0x03>;
 		#size-cells = <0x02>;
-		status = "disabled";
+		status = "okay";
+		vpcie3v3-supply = <0x161>;
 
 		legacy-interrupt-controller {
 			interrupt-controller;
@@ -4973,6 +4974,15 @@
 				rockchip,pins = <0x04 0x02 0x00 0x117>;
 				phandle = <0x97>;
 			};
+			pcie2-bkey-pwr {
+				rockchip,pins = <0x03 0x1a 0x00 0x117>;
+				phandle = <0x160>;
+			};
+			pcie2-4g-pwr {
+				rockchip,pins = <0x04 0x07 0x00 0x117>;
+				phandle = <0x162>;
+			};
+
 		};
 
 		pcie3 {
@@ -5984,6 +5994,52 @@
 		startup-delay-us = <0x186a0>;
 		vin-supply = <0x30>;
 		phandle = <0x133>;
+	};
+
+	vcc3v3-bkey {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_bkey";
+		regulator-min-microvolt = <0x325aa0>;
+		regulator-max-microvolt = <0x325aa0>;
+		enable-active-high;
+		gpios = <0x144 0x1a 0x00>;
+		pinctrl-names = "default";
+		pinctrl-0 = <0x160>;
+		startup-delay-us = <0xc350>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <0xa0>;
+		phandle = <0x161>;
+	};
+
+	vcc3v3-4g {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_4g";
+		regulator-min-microvolt = <0x325aa0>;
+		regulator-max-microvolt = <0x325aa0>;
+		enable-active-high;
+		gpios = <0x8e 0x07 0x00>;
+		pinctrl-names = "default";
+		pinctrl-0 = <0x162>;
+		startup-delay-us = <0xc350>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <0xa0>;
+		phandle = <0x163>;
+	};
+
+	vcc3v8-modem {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v8_modem";
+		regulator-min-microvolt = <3800000>;
+		regulator-max-microvolt = <3800000>;
+		regulator-always-on;
+		regulator-boot-on;
+		enable-active-high;
+		gpios = <0x8e 0x03 0x00>;
+		startup-delay-us = <200000>;
+		vin-supply = <0x146>;
+		phandle = <0x154>;
 	};
 
 	hdmi0-con {

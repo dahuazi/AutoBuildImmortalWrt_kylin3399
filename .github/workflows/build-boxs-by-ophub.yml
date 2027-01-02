@@ -221,7 +221,7 @@ jobs:
       # 仅把启动分区里的 DTB 换成 mainline 6.18 兼容版 rk3588-minipc-v11 DTB，
       # 并把 0x8000 的 idbloader 与 0x800000 的 U-Boot 换成板载 rkweb U-Boot。
       # 注意: rk3588-minipc-v11-immortalwrt-618.dtb 已是 mainline 6.18 风格
-      # (rkweb,iwrt-dtb-rev = "20261227-mainline618-4")，直接使用，不能再经 fix_dtb.py 转换
+      # (rkweb,iwrt-dtb-rev = "20270102-mainline618-5")，直接使用，不能再经 fix_dtb.py 转换
       # (fix_dtb.py 只用于把旧 vendor DTB 转成主线编号的 ImageBuilder 6.6/6.12 流程)。
       - name: Patch rk3588-minipc-v11 image (DTB + rkweb U-Boot)
         if: ${{ inputs.openwrt_board == 'rk3588-minipc-v11' }}
