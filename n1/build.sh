@@ -93,6 +93,13 @@ else
 fi
 
 
+# 剔除 prepare-packages.sh 因 ipk 损坏而移除的包，避免 opkg 报 Unknown package 导致整个构建失败
+if [ -s /tmp/dropped-packages.txt ]; then
+    echo "⚠️ 以下损坏的第三方 ipk 无法修复，将从安装列表剔除:"
+    sed 's/^/   - /' /tmp/dropped-packages.txt
+    PACKAGES=$(printf '%s\n' "$PACKAGES" | tr ' ' '\n' | grep -vxF -f /tmp/dropped-packages.txt | paste -sd' ' -)
+fi
+
 # 构建镜像
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Building image with the following packages:"
 echo "$PACKAGES"
